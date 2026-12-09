@@ -516,38 +516,35 @@ SLEEP_HOME=/tmp/my-sleep ./sleep.py status -v
 
 ### Development builds
 
-A build can be published without shipping a version. `tools/dev-release.sh` asks
-the release workflow for a stamped build, and the workflow publishes it under the
-`dev` dist-tag:
+On Linux, `tools/dev-release.sh` publishes directly to npm using the machine's
+`~/.npmrc`. It packs the current checkout into a temporary directory, stamps
+the packed manifest with `-dev.<UTC timestamp>` (including seconds), and runs
+`npm publish --access public --tag dev`. The source version and the `latest`
+dist-tag stay unchanged. This path does not dispatch GitHub Actions.
 
 ```bash
-npm i pi-sleep-agent@dev    # the newest build
-npm i pi-sleep-agent        # still the last released version
+npm i pi-sleep-agent@dev    # the newest development build
+npm i pi-sleep-agent        # the last released version
 ```
 
-Two versions therefore exist at once and only one of them is a promise. `latest`
-moves when `package.json` changes and a real version ships; a build carries a
-`-dev.<UTC minute>` suffix, leaves the manifest's number alone, and skips the
-GitHub Release, because a Releases page is a record of shipped versions and a
-build every five minutes would bury it.
+The publisher needs Node.js, npm, `flock`, and a token with publish access.
+On `sbom-scanner`, the `ubuntu` crontab runs it every five minutes:
 
-Install it as a LaunchAgent for a build every five minutes (macOS). The plist
-lives beside the other user agents, not in this repository:
-
-```bash
-launchctl bootstrap gui/$(id -u) \
-  ~/Library/LaunchAgents/com.aydinnyunus.pi-sleep-dev-release.plist
-launchctl print gui/$(id -u)/com.aydinnyunus.pi-sleep-dev-release | grep runs
+```cron
+PATH=/usr/local/bin:/usr/bin:/bin
+SLEEP_HOME=/home/ubuntu/.sleep
+SLEEP_RELEASE_REPO=/home/ubuntu/sleep
+*/5 * * * * /home/ubuntu/sleep/tools/dev-release.sh >/dev/null 2>&1
 ```
 
-Stop it again with `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.aydinnyunus.pi-sleep-dev-release.plist`.
-The plist stays on disk, so the `bootstrap` line above brings it back.
+Check the schedule with `crontab -l`. To stop publishing, remove only the
+`dev-release.sh` entry with `crontab -e`. No local macOS LaunchAgent is needed.
 
-The script prints nothing when it works and one line to
-`~/.sleep/logs/dev-release.log` when it does not, so an empty log is the healthy
-state. It refuses to dispatch while a previous build is still running, because a
-second stamp taken mid-build would try to publish a version the first one is
-about to take.
+Each run logs its start, published version, or failure in
+`~/.sleep/logs/dev-release.log`. A `flock` lock prevents overlapping publishes
+and releases automatically when the process ends. Temporary package files are
+removed after each run. Builds use the current checkout; this script does not
+update it from GitHub.
 
 ### Where permanent memory is written
 
