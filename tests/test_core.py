@@ -391,6 +391,29 @@ class T(unittest.TestCase):
         self.assertEqual(rows[0]["rediscovered"], 0)
         self.assertEqual(rows[0]["threshold_weeks"], 6.5)
 
+    def test_a_candidate_without_an_id_is_skipped_not_fatal(self):
+        # A half-written candidate (no id) cannot be addressed by any verb, and the
+        # nightly pass died on it: one such file raised KeyError inside add_candidate
+        # and doctor. The reader must skip it; doctor reports it instead.
+        cdir = os.path.join(TMP, "candidates")
+        bad = os.path.join(cdir, "no-id-record.md")
+        with open(bad, "w", encoding="utf-8") as fh:
+            fh.write("---\ninjected: 1\ninjected_at: 2026-11-21T13:38:56+0300\n---")
+        try:
+            # The id-less file is invisible to the reader rather than fatal to it.
+            self.assertEqual([c for c in store.list_candidates() if not c.get("id")], [])
+            self.assertTrue(all(c.get("id") for c in store.list_candidates(with_body=True)))
+            ok, cid = store.add_candidate("a fresh fact written while a broken file sits in the pool",
+                                          kind="fact", source="agent")
+            self.assertTrue(ok, cid)
+            rows = store.doctor()
+            self.assertIsInstance(rows, list)
+        finally:
+            os.remove(bad)
+            for c in store.list_candidates():
+                if c.get("id") == "unused":
+                    pass
+
     def test_one_injection_is_not_yet_evidence_about_the_record(self):
         # A single injection can be a session that ended before it read anything, so
         # the bar is two. Without this the check fires on every freshly served record.

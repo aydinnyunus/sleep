@@ -527,6 +527,10 @@ def list_candidates(status: str | None = None, with_body: bool = False) -> list[
                 meta, body = parse(fh.read())
         except OSError:
             continue
+        # No id means no verb can address it (get_candidate builds a path from the id),
+        # and callers that key on `id` would raise. Unaddressable, so not a candidate.
+        if not meta.get("id"):
+            continue
         meta["_path"] = p
         if with_body:
             meta["_body"] = body
