@@ -187,14 +187,27 @@ def distill(session: str | None = None, model: str | None = None,
     if not recs:
         return {"ok": True, "reason": "buffer empty", "proposals": 0, "accepted": 0,
                 "consumed": False}
+    # With no session named the buffer is every session's file at once, so one window
+    # has to cover them all and the oldest records of every session fall outside it
+    # while none of them is ever pruned. Each file is a pass of its own - the same
+    # definition run_sleep and prune_session already use - so the read is pooled only
+    # to see which sessions carry unread backlog, and the window is reported per
+    # session rather than against the concatenation.
+    backlog = store.buffer_backlog() if session is None else {}
     projects, unaddressed = _project_groups(recs)
     _sent, outside_window = _window_split(recs)
+    # One shape for both paths, so the preview and the real pass cannot disagree about
+    # how much of a session is unread.
+    unread = ({"session_backlog": backlog, "sessions_over_window": len(backlog)}
+              if backlog else {})
     if dry_run:
-        return {"ok": True, "dry_run": True, "buffer_records": len(recs),
-                "outside_window": len(outside_window),
-                **_warn_field(len(outside_window), len(recs)),
-                "projects": [o for o, _ in projects], "unaddressed": len(unaddressed),
-                "would_send": _fmt_buffer(recs)[:2000]}
+        preview = {"ok": True, "dry_run": True, "buffer_records": len(recs),
+                   "outside_window": len(outside_window),
+                   **_warn_field(len(outside_window), len(recs)),
+                   "projects": [o for o, _ in projects], "unaddressed": len(unaddressed),
+                   **unread}
+        preview["would_send"] = _fmt_buffer(recs)[:2000]
+        return preview
     if not projects:
         return {"ok": False, "reason": "no project address in buffer",
                 "buffer_records": len(recs), "proposals": 0, "accepted": 0,
@@ -232,6 +245,11 @@ def distill(session: str | None = None, model: str | None = None,
     # is that a night which leaves any behind says so, because "proposals: 2" on a
     # 300-record buffer reads as a complete pass and is not one.
     ing["outside_window"] = len(outside_window)
+    # A session whose own file exceeds the window is the honest unit of "unread": a
+    # file no pass will finish reading. Named per session so the number can be acted
+    # on (prune it, split it) instead of being read off a total that compares against
+    # a limit it was never measured against.
+    ing.update(unread)
     ing.update(_warn_field(len(outside_window), len(recs)))
     # "consumed" is what entitles a sleep to prune: the pass produced proposals.
     # Unaddressed records were never read by any pass, so they must not be pruned.

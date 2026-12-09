@@ -282,6 +282,21 @@ def buffer_session_counts() -> dict:
     return out
 
 
+def buffer_backlog() -> dict:
+    """{session: unread count} for sessions whose own file is larger than one window.
+
+    A pass is shown the newest BUFFER_WINDOW records, and it reads one session's
+    file. So a session with more records than the window carries the difference as
+    a backlog no pass will read until the file shrinks - and the total across
+    sessions hides it, because fifty sessions of ten records read fine and only a
+    single file over the window is genuinely stuck.
+    """
+    from . import consolidate as _consolidate
+    window = _consolidate.BUFFER_WINDOW
+    return {name: count - window
+            for name, count in buffer_session_counts().items() if count > window}
+
+
 # ------------------------------------------------------- similarity/dedup ---
 
 # A proposal that paraphrases an already-refused candidate must not reborn as a

@@ -3327,6 +3327,20 @@ class BufferWindow(Sandbox):
         self.assertEqual(found[0]["window"], self.WINDOW)
         self.assertEqual(found[0]["outside_window"], 2)
 
+    def test_the_no_session_pass_names_which_sessions_carry_backlog(self):
+        # With no session named the read is every file at once, so one window cannot
+        # cover them and the pooled total hides the sessions that are actually stuck.
+        # The backlog is per session, the same unit a pass and a prune both use.
+        self.fill(self.WINDOW + 4)
+        for i in range(3):
+            self.cli("capture", "other session note %d" % i,
+                     "--session", "small", "--cwd", self.proj_a)
+        rep = self.cli("distill", "--dry-run")
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        doc = json.loads(rep.stdout)
+        self.assertEqual(doc["sessions_over_window"], 1, rep.stdout)
+        self.assertEqual(doc["session_backlog"], {"win": 4}, rep.stdout)
+
     def test_a_skipped_pass_still_reports_the_window_it_did_not_read(self):
         # sleep_gate refuses a second pass inside the interval. The refusal is about
         # WHEN, and the buffer size is about WHAT, so the count survives the skip.
