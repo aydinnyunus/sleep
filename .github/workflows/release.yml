@@ -119,8 +119,16 @@ jobs:
           TAG="v${{ steps.version.outputs.version }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag "$TAG"
-          git push origin "$TAG"
+          # A tag can already exist: a re-run of the same commit, or a race between
+          # two runs, would otherwise die on `fatal: tag already exists` after the
+          # bump commit was already pushed. Creating it is idempotent; the tag and
+          # the Release it points at are the same either way.
+          if git ls-remote --tags origin "$TAG" | grep -q "$TAG"; then
+            echo "Tag $TAG already on the remote; reusing it."
+          else
+            git tag "$TAG"
+            git push origin "$TAG"
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           # Publishing and the Release ride together now: every run that got past
           # the bump guard is a real version. force_publish only exists to re-publish
