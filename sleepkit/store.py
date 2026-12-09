@@ -162,6 +162,29 @@ def parse(text: str) -> tuple[dict, str]:
 
 
 # --------------------------------------------------------------- capture ----
+def _already_buffered(rec: dict) -> bool:
+    """True when this exact observation is already in its session's buffer file."""
+    name = (rec.get("session") or "anon") + ".jsonl"
+    p = os.path.join(paths.buffer_dir(), name)
+    if not os.path.isfile(p):
+        return False
+    try:
+        with open(p, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    other = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (other.get("text") == rec.get("text")
+                        and other.get("kind") == rec.get("kind")):
+                    return True
+    except OSError:
+        return False
+    return False
+
 def capture(text: str, kind: str = "fact", source: str = "agent", session: str = "",
             cwd: str = "", evidence: list[str] | None = None,
             tags: list[str] | None = None) -> tuple[bool, str]:
@@ -204,6 +227,12 @@ def capture(text: str, kind: str = "fact", source: str = "agent", session: str =
                   encoding="utf-8") as fh:
             json.dump(rec, fh, indent=2, sort_keys=True)
         return False, "quarantined: " + reason
+    # The same text captured twice (a redelivered hook payload, a replay that re-reads
+    # a buffer) is one observation, not two. Appending it again inflates every count a
+    # later pass reads and lets the same line be consolidated repeatedly. Identity is
+    # text plus session plus kind: the same words in a different session are two events.
+    if _already_buffered(rec):
+        return True, rec["id"]
     with open(os.path.join(paths.buffer_dir(), (rec["session"] or "anon") + ".jsonl"), "a",
               encoding="utf-8") as fh:
         fh.write(json.dumps(rec, sort_keys=True) + "\n")

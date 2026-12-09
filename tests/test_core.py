@@ -873,6 +873,29 @@ class T(unittest.TestCase):
         self.assertEqual(store.buffer_counts()["records"], 1,
                          "only the typed one may sit in the buffer")
 
+    def test_capture_does_not_store_the_same_observation_twice(self):
+        """A redelivered payload is one observation, not two.
+
+        The same text captured again inflated every count a later pass reads and
+        let one line be consolidated repeatedly; the store collapsed such pairs
+        only after the fact, if at all.
+        """
+        before = store.buffer_counts()["records"]
+        ok1, id1 = store.capture("the release job waits on the vault rotation",
+                                 kind="fact", source="agent", session="dupA")
+        ok2, id2 = store.capture("the release job waits on the vault rotation",
+                                 kind="fact", source="agent", session="dupA")
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        self.assertEqual(store.buffer_counts()["records"], before + 1)
+        self.assertEqual(len(store.read_buffer("dupA")), 1)
+        # The same words in a different session are a separate event, not a dup.
+        store.capture("the release job waits on the vault rotation",
+                      kind="fact", source="agent", session="dupB")
+        self.assertEqual(len(store.read_buffer("dupB")), 1)
+        self.assertEqual(store.buffer_counts()["records"], before + 2)
+        self.assertNotEqual(id1, id2)
+
     def test_hook_drops_the_pipelines_own_injected_block(self):
         """Sleep's injected context returns on the same hook as a typed prompt.
 
