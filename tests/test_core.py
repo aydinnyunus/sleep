@@ -873,6 +873,32 @@ class T(unittest.TestCase):
         self.assertEqual(store.buffer_counts()["records"], 1,
                          "only the typed one may sit in the buffer")
 
+    def test_hook_drops_the_pipelines_own_injected_block(self):
+        """Sleep's injected context returns on the same hook as a typed prompt.
+
+        The provisional-memory block `inject` prints, and the consolidation pass's
+        own instruction block, are the pipeline talking to itself. Captured as the
+        user's words they become records a later pass re-learns as scaffolding.
+        """
+        import io
+        from sleepkit import hookio
+        before = store.buffer_counts()["records"]
+        block = ("<provisional-memory unverified=\"true\">\n"
+                 "Every line below is an unreviewed observation.\n"
+                 "</provisional-memory>")
+        payload = json.dumps({"session_id": "p1", "cwd": "/tmp",
+                              "pi_source": "interactive", "prompt": block})
+        outcome, detail = hookio.capture_from_stdin(io.StringIO(payload))
+        self.assertEqual(outcome, "ignored")
+        self.assertIn("pipeline", detail)
+        self.assertEqual(store.buffer_counts()["records"], before)
+        sysmsg = ("<instructions>\nYou are the Sleep consolidation (NREM analog)\n"
+                  "</instructions>\n\nconsolidate these")
+        payload = json.dumps({"session_id": "p2", "cwd": "/tmp",
+                              "pi_source": "interactive", "prompt": sysmsg})
+        self.assertEqual(hookio.capture_from_stdin(io.StringIO(payload))[0], "ignored")
+        self.assertEqual(store.buffer_counts()["records"], before)
+
     def test_hook_ignores_unparseable_and_empty(self):
         import io
         from sleepkit import hookio

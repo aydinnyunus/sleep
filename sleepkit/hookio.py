@@ -79,6 +79,18 @@ def provenance(payload: dict) -> str:
     return "user" if str(marker) in _HUMAN_PI_SOURCES else "inferred"
 
 
+# Sleep's own injected context returns through the same hook as a typed prompt, so
+# markers, not provenance, tell the pipeline's scaffolding apart from the person.
+_PIPELINE_MARKERS = ("<provisional-memory",)
+
+
+def _is_pipeline_block(text: str) -> bool:
+    """True when this prompt is context sleep injected, not the person speaking."""
+    head = text.lstrip()
+    if any(marker in head for marker in _PIPELINE_MARKERS):
+        return True
+    return head.startswith("<instructions>") and "Sleep consolidation" in head
+
 def capture_from_stdin(stdin=None, kind: str = "preference",
                        tags: tuple[str, ...] = ("hook:userprompt",)) -> tuple[str, str]:
     """Returns (outcome, detail); outcome is captured|refused|quarantined|ignored."""
@@ -95,6 +107,8 @@ def capture_from_stdin(stdin=None, kind: str = "preference",
         return "ignored", "no user text in payload"
     if len(text) > MAX_CHARS:
         return "ignored", "payload too large"
+    if _is_pipeline_block(text):
+        return "ignored", "pipeline-injected context, not the user"
     ok, detail = store.capture(text, kind=kind, source=provenance(payload),
                                session=str(payload.get("session_id") or ""),
                                cwd=str(payload.get("cwd") or ""), tags=list(tags))
