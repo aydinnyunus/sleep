@@ -514,18 +514,28 @@ Use another home for testing or for a separate memory pool:
 SLEEP_HOME=/tmp/my-sleep ./sleep.py status -v
 ```
 
-### Development builds
+### Releases
 
-On Linux, `tools/dev-release.sh` publishes directly to npm using the machine's
-`~/.npmrc`. It packs the current checkout into a temporary directory, stamps
-the packed manifest with `-dev.<UTC timestamp>` (including seconds), and runs
-`npm publish --access public --tag dev`. The source version and the `latest`
-dist-tag stay unchanged. This path does not dispatch GitHub Actions.
+Every push to `main` publishes a real version. The GitHub Actions workflow bumps
+the patch number (`0.8.24` -> `0.8.25`), commits the bump, tags it, opens a
+GitHub Release, and publishes to the `latest` dist-tag, so a normal install
+always gets the newest commit:
 
 ```bash
-npm i pi-sleep-agent@dev    # the newest development build
-npm i pi-sleep-agent        # the last released version
+npm i pi-sleep-agent        # the newest released version
 ```
+
+The bump commit itself carries `[release]` and is skipped by the workflow, so the
+release does not trigger another release. There is no `dev` dist-tag: versions are
+normal semver, one per released commit.
+
+### Direct publishes from a scheduled machine
+
+A separate path exists for a machine that should publish without waiting on CI.
+`tools/dev-release.sh` packs the current checkout into a temporary directory,
+stamps the packed manifest with `-dev.<UTC timestamp>` (including seconds), and
+runs `npm publish --access public --tag dev`. The source version and the `latest`
+dist-tag stay unchanged, and this path does not dispatch GitHub Actions.
 
 The publisher needs Node.js, npm, `flock`, and a token with publish access.
 On `sbom-scanner`, the `ubuntu` crontab runs it every five minutes:

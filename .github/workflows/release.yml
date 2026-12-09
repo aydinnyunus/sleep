@@ -12,14 +12,6 @@ on:
         description: 'Publish even though the v<version> tag already exists'
         type: boolean
         default: false
-      # A build stamp, not a release: the version gets a `-dev.<UTC stamp>`
-      # suffix and publishes under the `dev` dist-tag, so `latest` never moves
-      # and nobody installing the package by name receives an unfinished build.
-      # Use this when the point is "a fresh build exists", not "a version shipped".
-      dev_release:
-        description: 'Publish a -dev.<UTC> build on the dev dist-tag (latest untouched)'
-        type: boolean
-        default: false
 
 # GitHub Release + tag creation need write access to the repo. npm publish takes
 # whichever of two credentials the repo has, in this order:
@@ -38,13 +30,12 @@ on:
 # (package -> Settings -> Trusted Publisher) has to name this repository and this
 # workflow file; the token path needs no such setting, only the secret.
 #
-# Two kinds of run reach npm, and which one you get is the point of the
-# `dev_release` input:
-#   a real version, driven by a change to `package.json`, publishes to `latest`;
-#   a stamped build (`0.8.<n>-dev.<UTC minute>`) publishes to `dev`, keeps
-#   `package.json` untouched, and skips the GitHub Release. Runs in a loop are
-#   meant to be the second kind, because `latest` is a promise to everyone who
-#   installs the package by name and a machine on a timer cannot make it.
+# Every push to main publishes a real version: the run bumps the patch number,
+# commits it, tags it, opens a GitHub Release and publishes to `latest`. A dev
+# build that keeps the number and hides behind a `dev` dist-tag was removed on
+# request: releases are normal versioning, and each commit is one release. The
+# bump commit re-triggers this workflow, so the release job exits early when the
+# head commit is the bump itself (see the guard on the "version" step).
 permissions:
   contents: write
   id-token: write
@@ -82,84 +73,56 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Read package version
+      - name: Bump the version
         id: version
         run: |
-          VER=$(node -p "require('./package.json').version")
-          # A dev build is stamped, not bumped. The stamp has to land in the file
-          # itself: `npm publish` reads the version from package.json and ignores
-          # any variable this step exports, so a stamp that lives only in
-          # $GITHUB_OUTPUT publishes the un-stamped number and collides with the
-          # version the first dev build already took (measured on 2026-11-17,
-          # where the log said `npm notice version: 0.8.24` for a `-dev.` run).
-          #
-          # The edit is confined to the runner's checkout - nothing here is
-          # committed or pushed - so the repository's own number is untouched.
-          # UTC to the minute is what makes each build's version unique.
-          if [ "${{ inputs.dev_release }}" = "true" ]; then
-            STAMP=$(date -u +%Y%m%d%H%M)
-            VER="$VER-dev.$STAMP"
-            # Rewrite the one line, not the whole file: JSON.stringify would
-            # reformat the manifest and strip the trailing newline, which turns a
-            # version bump into a whole-file diff for anyone comparing the
-            # tarball's manifest with the repository's.
-            # shellcheck disable=SC2016  # $1/$2 are node's, not the shell's
-            node -e '
-              const fs = require("fs");
-              const raw = fs.readFileSync("package.json", "utf8");
-              const next = raw.replace(
-                /("version"\s*:\s*")[^"]*(")/,
-                "$1" + process.argv[1] + "$2"
-              );
-              if (next === raw) {
-                console.error("no version line rewrote; refusing to publish an unstamped build");
-                process.exit(1);
-              }
-              fs.writeFileSync("package.json", next);
-            ' "$VER"
-            echo "package.json now carries: $(node -p "require('./package.json').version")"
-            echo "dist_tag=dev" >> "$GITHUB_OUTPUT"
-          else
-            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+          # The head commit already being the bump would re-trigger this workflow
+          # forever, so the bump commit is the one commit that does not release.
+          if git log -1 --format=%s | grep -q '\[release\]'; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Head commit is the release bump; nothing to publish."
+            exit 0
           fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          # npm publish reads the version from package.json and ignores any variable
+          # this step exports, so the bump has to land in the file itself and be
+          # committed: the tag, the Release and the tarball's manifest all read it.
+          # Rewrite the one line rather than JSON.stringify the whole file, which
+          # would reformat the manifest and turn a bump into a whole-file diff.
+          # shellcheck disable=SC2016  # $1 is node's, not the shell's
+          node -e '
+            const fs = require("fs");
+            const raw = fs.readFileSync("package.json", "utf8");
+            const m = raw.match(/"version"\s*:\s*"(\d+)\.(\d+)\.(\d+)"/);
+            if (!m) { console.error("no version line to bump"); process.exit(1); }
+            const next = m[1] + "." + m[2] + "." + (Number(m[3]) + 1);
+            fs.writeFileSync("package.json",
+              raw.replace(/("version"\s*:\s*")[^"]*(")/, "$1" + next + "$2"));
+            console.log(next);
+          '
+          VER=$(node -p "require('./package.json').version")
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-      - name: Check whether v<version> tag already exists (idempotency)
+      - name: Create and push v<version> tag
         id: tag
+        if: steps.version.outputs.skip != 'true'
         run: |
           TAG="v${{ steps.version.outputs.version }}"
-          if git tag -l "$TAG" | grep -q "$TAG"; then
-            echo "released=false" >> "$GITHUB_OUTPUT"
-            RELReleased=false
-            echo "Tag $TAG exists; not creating it again."
-          else
-            echo "released=true" >> "$GITHUB_OUTPUT"
-            RELReleased=true
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag "$TAG"
-            git push origin "$TAG"
-          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "$TAG"
+          git push origin "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          # Publishing is a separate question from tagging. The npm step has its
-          # own already-live guard, and the Release step is idempotent in gh, so
-          # this only decides whether to ask them at all.
-          if [ "${{ inputs.dev_release }}" = "true" ]; then
-            # A stamped build always publishes, and it never creates a GitHub
-            # Release: the Releases page is a record of shipped versions, and a
-            # build every few minutes would bury it under noise.
-            echo "publish=true" >> "$GITHUB_OUTPUT"
+          # Publishing and the Release ride together now: every run that got past
+          # the bump guard is a real version. force_publish only exists to re-publish
+          # a number whose tag is already on the remote, which the npm already-live
+          # guard and gh's idempotent release create both tolerate.
+          if [ "${{ steps.version.outputs.skip }}" = "true" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
             echo "release=false" >> "$GITHUB_OUTPUT"
-            echo "dev build; publishing without a GitHub Release."
-          elif [ "${{ inputs.force_publish }}" = "true" ]; then
+            echo "bump commit; nothing to publish."
+          else
             echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "release=true" >> "$GITHUB_OUTPUT"
-            echo "force_publish requested; running the release and publish steps."
-          else
-            # RELReleased is set in both branches above; do not re-read this step's own
-            # outputs here, actionlint rejects self-reference within a step.
-            PUBLISH="${RELReleased:-false}"
-            echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
-            echo "release=$PUBLISH" >> "$GITHUB_OUTPUT"
           fi
       - name: Create GitHub Release
         id: release
@@ -181,12 +144,9 @@ jobs:
         if: steps.tag.outputs.publish == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          # Which dist-tag the build lands on. `latest` is a promise to everyone
-          # who runs `npm i pi-sleep-agent`, so only a real version sets it; a
-          # stamped build goes to `dev`, where it can be installed by name and
-          # still cannot reach a normal install. npm's own default tag is
-          # `latest`, which is why passing this explicitly is the whole point.
-          DIST_TAG: ${{ steps.version.outputs.dist_tag }}
+          # Always `latest`: every run that reaches here is a shipped version, and a
+          # version that hides behind a `dev` tag is exactly what was removed.
+          DIST_TAG: latest
           # A stored automation token wins when the repo has one, because the
           # trusted publisher on npmjs.com is a one-time setting outside this
           # repo and cannot be created from here. With the secret absent the step
