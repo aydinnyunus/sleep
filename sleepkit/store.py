@@ -1009,6 +1009,12 @@ def _archived_candidates(with_body: bool = False) -> list:
                 meta, body = parse(fh.read())
         except (OSError, ValueError):
             continue
+        # Same rule as list_candidates: no id means no verb can address the record, and
+        # the callers that key on `id` - scoring a paraphrase against a refusal, and
+        # printing the refused list - raise a KeyError rather than report it. The archive
+        # is fed by hand as well as by promote, so a file without an id is reachable.
+        if not meta.get("id"):
+            continue
         meta["_path"] = p
         if with_body:
             meta["_body"] = body

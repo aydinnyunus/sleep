@@ -230,6 +230,22 @@ class T(unittest.TestCase):
         self.assertTrue(ok2, "a different fact about the same subject must sail through")
         self.assertEqual(len(store.list_candidates()), 2)
 
+    def test_an_archived_record_without_an_id_does_not_break_the_refusal_scan(self):
+        """doctor and the refusal scan read candidates/ and the archive together. The
+        archive also takes hand-written files, so one without an id used to raise
+        KeyError from the `id`-keyed loops instead of being passed over."""
+        adir = paths.archive_dir("candidates")
+        os.makedirs(adir, exist_ok=True)
+        with open(os.path.join(adir, "noid.md"), "w", encoding="utf-8") as fh:
+            fh.write("---\nstatus: refused\nkind: fact\n---\na refused idea\n")
+        self.assertEqual(store._archived_candidates(), [])
+        ok, cid = store.add_candidate("a refused idea", kind="fact", source="agent",
+                                      trust="observed", cwd="/tmp/proj")
+        self.assertTrue(ok, cid)
+        self.assertTrue(store.set_status(cid, "refused", {"notes": "no"}))
+        best, score = store.refused_collision("a refused idea")
+        self.assertEqual(best, cid)
+
     def test_candidate_speculative_cannot_be_promoted(self):
         _, cid = store.add_candidate("maybe the flaky test is a race", source="inferred",
                                      trust="speculative")
