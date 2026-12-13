@@ -2898,6 +2898,54 @@ class ProjectAttribution(Sandbox):
         # The buffer was consumed (pruned) because the passes produced proposals.
         self.assertEqual(len(self.buffer_records()), 0)
 
+    def test_nightly_archives_only_the_window_it_processed(self):
+        def records(session, start):
+            return [dict(id=f"b{i}", session=session, cwd=self.proj_a, kind="fact",
+                         text=f"Gateway observation {i}") for i in range(start, start + 20)]
+
+        expected = []
+        for n in range(7):
+            session = f"batch{n}"
+            batch = records(session, n * 20)
+            self.write(os.path.join(self.buffer_dir(), session + ".jsonl"),
+                       "".join(json.dumps(row) + "\n" for row in batch))
+            expected.extend(batch)
+
+        result = self.cli("nightly", "--replay-limit", "0", CLAUDE_BIN=self.proposal_claude(),
+                          SLEEP_FAKE_PROPOSAL=self.BODY)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)["sleep"]
+        self.assertEqual(report["outside_window"], 20)
+        self.assertEqual(self.buffer_records(), expected[:20])
+        self.assertCountEqual(self._archived_buffer(report), expected[20:])
+
+    def _archived_buffer(self, report):
+        return [json.loads(line) for path in report["pruned"]["moved"]
+                for line in self.read(path).splitlines()]
+
+    def test_nightly_archives_successes_in_a_mixed_session(self):
+        rows = [dict(id=f"b{i}", session="mixed", cwd=cwd, kind="fact", text=text)
+                for i, (cwd, text) in enumerate([
+                    (self.proj_a, "Observed routing detail"),
+                    (self.proj_b, "Routine work only"),
+                    (os.path.join(self.home, "third"), "Transport failed here"),
+                    ("", "Project missing"),
+                ])]
+        self.write(os.path.join(self.buffer_dir(), "mixed.jsonl"),
+                   "".join(json.dumps(row) + "\n" for row in rows))
+        self._make_script("fake-claude-mixed", FAKE_CLAUDE_PROPOSAL.replace(
+            "sys.stdin.read()", 'prompt = sys.stdin.read()\n'
+            'if "Routine work only" in prompt:\n    print("No proposals.")\n    sys.exit(0)\n'
+            'if "Transport failed here" in prompt:\n    sys.exit(1)'))
+        result = self.cli("nightly", "--replay-limit", "0",
+                          CLAUDE_BIN=os.path.join(self.bin, "fake-claude-mixed"),
+                          SLEEP_FAKE_PROPOSAL=self.BODY)
+        report = json.loads(result.stdout)["sleep"]
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(self.buffer_records(), rows[2:])
+        self.assertCountEqual(self._archived_buffer(report), rows[:2])
+
     def test_refused_memory_coming_back_paraphrased_reburns_nothing(self):
         """The reviewer's replay case, run end to end: a consolidation pass whose
         model proposes a paraphrase of an already-refused idea must not file a fresh
@@ -3341,7 +3389,7 @@ class BufferWindow(Sandbox):
         # The count is of records the pass will not read, and the sentence has to say
         # both numbers: "7 skipped" alone does not tell you out of how many.
         self.assertIn("7 of %d buffer records" % want, doc["warn"], doc["warn"])
-        self.assertIn("not read or pruned", doc["warn"], doc["warn"])
+        self.assertIn("not read or archived", doc["warn"], doc["warn"])
 
     def test_status_names_the_window_before_the_next_pass_runs(self):
         self.fill(self.WINDOW + 3)

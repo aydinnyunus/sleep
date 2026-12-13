@@ -516,6 +516,10 @@ It is a duplicate of the ordering rule with a per-pair cost, left alone delibera
 
 ## 2026-11-03: the consolidation window is named, and the record left outside it is counted
 
+Superseded in part on 2026-12-13: the window is now taken per project, and the warn
+sentence says "not read or archived"; the pruning described below is no longer what the
+automatic pass runs. See the 2026-12-13 section at the end of this file.
+
 `_fmt_buffer` showed a consolidation pass only the newest 120 T0 records. Everything older was
 never read by any pass, and because pruning only clears what a pass consumed, never cleared either.
 Nothing said so: the night reported `proposals: 2` whether the buffer held 12 records or 300, and
@@ -549,6 +553,9 @@ still reads only the newest window and the rest still waits for the next night. 
 buffer in several passes is a separate change with its own cost (one model call per slice).
 
 ## 2026-11-03: a record's kind decides how long a quiet stretch is normal
+
+Superseded in part on 2026-12-13: `store.prune_session` is no longer called by the
+automatic pass. See the 2026-12-13 section at the end of this file.
 
 `kind` was carried on every record and read by nothing. All four kinds shared one pair of
 thresholds (`STALE_CANDIDATE_WEEKS = 4.0`, `UNUSED_CANDIDATE_WEEKS = 8.0`), `prune_buffer` moved
@@ -886,3 +893,50 @@ Tests: `tests/test_core.py` 78/78, `tests/test_cli.py` 174 tests with 4 pre-exis
 `TransportSelection` import errors (present at baseline, `ModuleNotFoundError: No module
 named 'sleepkit'` when the class runs without the module-level path setup),
 `tests/test_package.py` 3/3, `ruff check sleepkit/ tests/` clean.
+
+## 2026-12-13: the consolidation window is per project, and only consumed records are archived
+
+The gate review of the merged prune work (`.omo/evidence/e5a6adbe-gate-review.md`, REJECT,
+base 3af8d83, head e5a6adb) found three regressions of one shape: a pass that read records
+and could not finish them behaved as if the buffer had been cleared, or frozen entirely.
+
+- B1: a no-session pass over 140 records computed `outside_window > 0` and skipped the prune
+  ("unread records remain"), so the same records were re-read every night (7 sessions x 20
+  rows: the pre-fix code archived everything, the reviewed code left all 140).
+- B2: one record with an empty `cwd` (the Pi extension passes `ctx?.cwd || ""`) made
+  `unaddressed` truthy and vetoed the whole prune.
+- B3: `consumed = all(...)` counted a project that honestly answered "No proposals." as
+  unconsumed, so a mixed pass never archived.
+
+The fix removes the guesswork instead of tuning it. `distill` now takes an explicit `archive`
+flag (only `run_sleep` sets it), takes the window per project (`rows[-BUFFER_WINDOW:]` on each
+project's own rows, so one loud project cannot push a quiet one out of the pass), and treats a
+sub-pass as consumed when it returned proposals or answered "No proposals." exactly. What
+leaves the buffer is exactly the set of records those successful sub-passes were shown, via
+`store.archive_buffer_records`: each file is re-read under `.buffer-write.lock`, rows are
+matched by their canonical JSON (`json.dumps(row, sort_keys=True)` in a `Counter`), the
+archive is published before the source file is rewritten, and any row the pass never sent
+stays in place - including a record captured after the pass took its snapshot. A record
+outside its project's window, a record with no attributable project, and every record of a
+project whose model call failed all stay in T0 for a later pass. The pass report's `pruned`
+block carries `moved`, `archived_records` and `remaining`; when nothing was consumed it says
+`{"skipped": true, "reason": "no records consumed"}` instead of guessing.
+
+The window warn sentence now says the left-out records "were not read or archived", because
+"pruned" names the explicit `prune` command and not what the automatic pass does. The
+kind-aware `store.prune_session` described in the 2026-11-03 sections above is no longer
+called by `run_sleep`; it remains covered by `tests/test_core.py` and is not on any automatic
+path.
+
+Pinned by tests: `tests/test_cli.py::ProjectAttribution` gained
+`test_nightly_archives_only_the_window_it_processed` (7 sessions x 20 rows: `outside_window`
+20, the buffer keeps exactly the newest 120 per project, the archive holds the other 20) and
+`test_nightly_archives_successes_in_a_mixed_session` (one proposing project, one
+"No proposals." project, one project exiting 1, and one `cwd ""` row: only the two
+successful projects' rows leave the buffer; the pass still reports `ok: false`).
+
+Deliberately not changed: `prune` remains the explicit file-level clear-out (it carries
+`--older-than`, which has no record-level meaning); `buffer_backlog` and the doctor's
+per-session window finding are untouched; and nothing here repairs the model transport that
+has been exiting 1 on the live store since 2026-12-11. With every project failing, the
+correct outcome is exactly the new behavior: nothing archived, everything still in T0.
