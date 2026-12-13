@@ -24,33 +24,13 @@ def pending_dir() -> str:
     return d
 
 
-# The window one consolidation pass is shown. It is a display limit, not a policy:
-# whatever falls below it is NOT read by the pass and NOT pruned, and until 0.8.18
-# nothing said so. BUFFER_WINDOW is now named in one place so the count of records
-# left outside the window can be reported instead of being inferred from len().
+# Bound each project prompt without archiving the records left out of it.
 BUFFER_WINDOW = 120
 
 
-def _fmt_buffer(records: list[dict], limit: int = BUFFER_WINDOW) -> str:
-    lines = []
-    for r in records[-limit:]:
-        lines.append("- [%s|%s] %s" % (r.get("kind", "fact"), r.get("source", "?"),
-                                       r.get("text", "").replace("\n", " ")))
-    return "\n".join(lines)
-
-
-def _window_split(records: list) -> tuple:
-    """(sent, skipped): records inside the format window and those left outside it.
-
-    Only the newest BUFFER_WINDOW records are shown to the model, so a record with an
-    older ts is never read by any pass and never pruned (prune only runs on records the
-    pass consumed). One distinct session arriving with more than a window's worth of
-    captures would therefore be silently dropped from consolidation. The caller reports
-    the skipped count so that possibility is visible instead of invisible.
-    """
-    if len(records) <= BUFFER_WINDOW:
-        return list(records), []
-    return list(records[-BUFFER_WINDOW:]), list(records[:-BUFFER_WINDOW])
+def _fmt_buffer(records: list[dict]) -> str:
+    return "\n".join("- [%s|%s] %s" % (r.get("kind", "fact"), r.get("source", "?"),
+                                     r.get("text", "").replace("\n", " ")) for r in records)
 
 
 def _warn_field(skipped: int, total: int) -> dict:
@@ -71,7 +51,7 @@ def _window_warning(skipped: int, total: int) -> str:
     if skipped <= 0:
         return ""
     return ("%d of %d buffer records fell outside the %d-record window and were "
-            "not read or pruned" % (skipped, total, BUFFER_WINDOW))
+            "not read or archived" % (skipped, total, BUFFER_WINDOW))
 
 
 def existing_pool(origin: str) -> str:
@@ -166,11 +146,12 @@ def _consolidate_project(recs, origin, session, model, budget, prompt_file) -> d
         return {"ok": False, "llm_exit": res["exit"], "proposals": 0, "accepted": 0,
                 "refused": [], "accepted_ids": [], "consumed": False,
                 "llm_tail": safety.redact(res["stderr"][-400:])[0]}
-    _blocks, how = split_blocks(res["stdout"] or "")
-    ing = ingest_records(parse_stdout(res["stdout"] or ""), session=session or "",
-                         cwd=origin)
+    answer = res["stdout"] or ""
+    _blocks, how = split_blocks(answer)
+    ing = ingest_records(parse_stdout(answer), session=session or "", cwd=origin)
+    ing["consumed"] = bool(ing["proposals"] or answer.strip().casefold() in ("no proposals", "no proposals."))
     ing["parse"] = {"mode": how, "blocks": len(_blocks)}
-    if res["exit"] == 0 and not ing["proposals"] and how == "none":
+    if not ing["consumed"]:
         # The model answered and nothing in the answer matched the contract. Say so:
         # an empty night and a swallowed night are indistinguishable from the outside,
         # and only one of them is worth reading the log for.
@@ -184,85 +165,59 @@ def _consolidate_project(recs, origin, session, model, budget, prompt_file) -> d
     # The tail lands in state.json, where it outlives the night. Redact on the way in:
     # a model that echoes back a credential must not have it filed in plain text.
     ing["llm_tail"] = safety.redact((res["stdout"] or "")[-400:])[0]
-    ing["consumed"] = bool(res["exit"] == 0 and ing["proposals"])
     return ing
 
 
 def distill(session: str | None = None, model: str | None = None,
             budget: float = 0.5, prompt_file: str | None = None,
-            dry_run: bool = False) -> dict:
-    recs = [r for r in store.read_buffer(session)
+            dry_run: bool = False, *, archive: bool = False) -> dict:
+    files = store.read_buffer_files(session)
+    recs = [r for rows in files.values() for r in rows
             if not safety.is_pipeline_payload(r.get("text", ""))]
     if not recs:
         return {"ok": True, "reason": "buffer empty", "proposals": 0, "accepted": 0,
                 "consumed": False}
-    # With no session named the buffer is every session's file at once, so one window
-    # has to cover them all and the oldest records of every session fall outside it
-    # while none of them is ever pruned. Each file is a pass of its own - the same
-    # definition run_sleep and prune_session already use - so the read is pooled only
-    # to see which sessions carry unread backlog, and the window is reported per
-    # session rather than against the concatenation.
-    backlog = store.buffer_backlog() if session is None else {}
     projects, unaddressed = _project_groups(recs)
-    _sent, outside_window = _window_split(recs)
-    # One shape for both paths, so the preview and the real pass cannot disagree about
-    # how much of a session is unread.
-    unread = ({"session_backlog": backlog, "sessions_over_window": len(backlog)}
-              if backlog else {})
+    windows = [(origin, rows[-BUFFER_WINDOW:]) for origin, rows in projects]
+    outside = sum(len(rows) - len(sent) for (_, rows), (_, sent) in zip(projects, windows))
+    report = {"buffer_records": len(recs), "unaddressed": len(unaddressed),
+              "outside_window": outside, **_warn_field(outside, len(recs))}
+    if session is None:
+        backlog = {name[:-6]: len(rows) - BUFFER_WINDOW for name, rows in files.items()
+                   if len(rows) > BUFFER_WINDOW}
+        if backlog:
+            report.update(session_backlog=backlog, sessions_over_window=len(backlog))
     if dry_run:
-        preview = {"ok": True, "dry_run": True, "buffer_records": len(recs),
-                   "outside_window": len(outside_window),
-                   **_warn_field(len(outside_window), len(recs)),
-                   "projects": [o for o, _ in projects], "unaddressed": len(unaddressed),
-                   **unread}
-        preview["would_send"] = _fmt_buffer(recs)[:2000]
-        return preview
-    if not projects:
-        return {"ok": False, "reason": "no project address in buffer",
-                "buffer_records": len(recs), "proposals": 0, "accepted": 0,
-                "refused": [], "accepted_ids": [], "llm_exit": None, "consumed": False}
-    # One consolidation pass per project, each filed under that project's own recorded
-    # cwd. A mixed buffer used to fail closed because a single `origin` cannot be both
-    # projects; running per-project lets each project's truths land where their own
-    # sessions will look, and unaddressed records stay in the buffer (never pruned).
-    if len(projects) == 1:
-        ing = _consolidate_project(projects[0][1], projects[0][0], session,
-                                   model, budget, prompt_file)
+        return {"ok": True, "dry_run": True, **report,
+                "projects": [origin for origin, _ in windows],
+                "would_send": _fmt_buffer([r for _, sent in windows for r in sent])[:2000]}
+    if not windows:
+        return {"ok": False, "reason": "no project address in buffer", **report,
+                "proposals": 0, "accepted": 0, "refused": [], "accepted_ids": [],
+                "llm_exit": None, "consumed": False}
+
+    completed = set()
+    results = []
+    for origin, sent in windows:
+        sub = _consolidate_project(sent, origin, session, model, budget, prompt_file)
+        if sub["consumed"]:
+            completed.update(map(id, sent))
+        results.append(sub)
+    if len(results) == 1:
+        ing = results[0]
     else:
-        ing = {"ok": True, "proposals": 0, "accepted": 0, "refused": [],
-               "accepted_ids": [], "llm_exit": None, "consumed": False,
-               "per_project": []}
-        any_bad = False
-        for origin, recs_proj in projects:
-            sub = _consolidate_project(recs_proj, origin, session, model, budget,
-                                       prompt_file)
-            sub["origin"] = origin
-            sub["buffer_records"] = len(recs_proj)
-            ing["per_project"].append(sub)
-            ing["proposals"] += sub["proposals"]
-            ing["accepted"] += sub["accepted"]
-            ing["refused"] += sub["refused"]
-            ing["accepted_ids"] += sub["accepted_ids"]
-            if sub.get("llm_exit") != 0:
-                any_bad = True
-            ing["consumed"] = ing["consumed"] or sub["consumed"]
-        if any_bad:
-            ing["ok"] = False
-        ing["consumed"] = all(sub["consumed"] for sub in ing["per_project"])
-    ing["buffer_records"] = len(recs)
-    ing["unaddressed"] = len(unaddressed)
-    # Records the pass was never shown. Not an error and not a bug on its own; the point
-    # is that a night which leaves any behind says so, because "proposals: 2" on a
-    # 300-record buffer reads as a complete pass and is not one.
-    ing["outside_window"] = len(outside_window)
-    # A session whose own file exceeds the window is the honest unit of "unread": a
-    # file no pass will finish reading. Named per session so the number can be acted
-    # on (prune it, split it) instead of being read off a total that compares against
-    # a limit it was never measured against.
-    ing.update(unread)
-    ing.update(_warn_field(len(outside_window), len(recs)))
-    # "consumed" is what entitles a sleep to prune: the pass produced proposals.
-    # Unaddressed records were never read by any pass, so they must not be pruned.
+        for sub, (origin, rows) in zip(results, projects):
+            sub.update(origin=origin, buffer_records=len(rows))
+        ing = {"ok": all(sub.get("ok", True) for sub in results),
+               "proposals": sum(sub["proposals"] for sub in results),
+               "accepted": sum(sub["accepted"] for sub in results),
+               "refused": [r for sub in results for r in sub["refused"]],
+               "accepted_ids": [cid for sub in results for cid in sub["accepted_ids"]],
+               "llm_exit": None, "consumed": bool(completed), "per_project": results}
+    ing.update(report)
+    if archive and completed:
+        ing["pruned"] = store.archive_buffer_records({
+            name: [r for r in rows if id(r) in completed] for name, rows in files.items()})
     return ing
 
 
@@ -628,7 +583,7 @@ def run_sleep(session=None, model=None, budget_usd=1.0, min_records=3,
         return {"action": "locked", "reason": "another consolidation is running",
                 "buffer_records": records}
     try:
-        result = distill(session=session, model=model, budget=budget_usd)
+        result = distill(session=session, model=model, budget=budget_usd, archive=True)
         state = paths.read_state()
         state["last_sleep"] = paths.now()
         state["sleep_count"] = int(state.get("sleep_count", 0)) + 1
@@ -636,24 +591,7 @@ def run_sleep(session=None, model=None, budget_usd=1.0, min_records=3,
                                       ("proposals", "accepted", "refused", "llm_exit",
                                        "buffer_records", "outside_window", "gate")}
         paths.write_state(state)
-        # Synaptic pruning only after a consolidation that actually produced
-        # proposals. Pruning a buffer the model never read would silently discard
-        # the session's observations.
-        #
-        # Per session, not the whole directory, because the interesting case is one
-        # session whose file outgrew the read window: a file-level move takes the
-        # oldest records with it, and those are exactly the records no pass read. The
-        # session is the one this pass consolidated; with no session given, the buffer
-        # is cleared as a whole under the old file-level rule.
-        if (result.get("consumed") and not result.get("unaddressed")
-                and (session or not result.get("outside_window"))):
-            if session:
-                result["pruned"] = store.prune_session(session)
-            else:
-                result["pruned"] = store.prune_buffer(older_than_hours=0.0)
-        else:
-            result["pruned"] = {"skipped": True, "reason": (
-                "unread records remain" if result.get("consumed") else "no proposals consumed")}
+        result.setdefault("pruned", {"skipped": True, "reason": "no records consumed"})
         result["action"] = "ran"
         return result
     finally:

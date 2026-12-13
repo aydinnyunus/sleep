@@ -18,6 +18,8 @@ import re
 import shutil
 import tempfile
 import time
+from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import wraps
 
@@ -163,6 +165,19 @@ def parse(text: str) -> tuple[dict, str]:
     return meta, rest.strip()
 
 
+@contextmanager
+def _store_lock(filename: str):
+    with open(os.path.join(paths.home(), filename), "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 # --------------------------------------------------------------- capture ----
 def _already_buffered(rec: dict) -> bool:
     """True when this exact observation is already in its session's buffer file."""
@@ -235,55 +250,57 @@ def capture(text: str, kind: str = "fact", source: str = "agent", session: str =
     # a buffer) is one observation, not two. Appending it again inflates every count a
     # later pass reads and lets the same line be consolidated repeatedly. Identity is
     # text plus session plus kind: the same words in a different session are two events.
-    if _already_buffered(rec):
-        return True, rec["id"]
-    with open(os.path.join(paths.buffer_dir(), (rec["session"] or "anon") + ".jsonl"), "a",
-              encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    with _store_lock(".buffer-write.lock"):
+        if not _already_buffered(rec):
+            with open(os.path.join(paths.buffer_dir(), (rec["session"] or "anon") + ".jsonl"),
+                      "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
     return True, rec["id"]
 
 
-def read_buffer(session: str | None = None) -> list[dict]:
-    out = []
-    d = paths.buffer_dir()
-    names = [session + ".jsonl"] if session else sorted(os.listdir(d))
+def _buffer_record(line: bytes) -> dict | None:
+    try:
+        record = json.loads(line)
+    except (ValueError, UnicodeError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def read_buffer_files(session: str | None = None) -> dict[str, list[dict]]:
+    """Read the T0 snapshot grouped by its actual source filename."""
+    directory = paths.buffer_dir()
+    names = [session + ".jsonl"] if session else sorted(os.listdir(directory))
+    files = {}
     for name in names:
-        p = os.path.join(d, name)
-        if not os.path.isfile(p):
+        if not name.endswith(".jsonl"):
             continue
-        with open(p, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    try:
-                        out.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-    return out
+        try:
+            with open(os.path.join(directory, name), "rb") as fh:
+                files[name] = [rec for line in fh if (rec := _buffer_record(line)) is not None]
+        except (FileNotFoundError, IsADirectoryError):
+            continue
+    return files
+
+
+def read_buffer(session: str | None = None) -> list[dict]:
+    return [record for rows in read_buffer_files(session).values() for record in rows]
 
 
 def buffer_counts() -> dict:
-    d = paths.buffer_dir()
-    files = [f for f in os.listdir(d) if f.endswith(".jsonl")]
-    return {"files": len(files),
-            "records": len(read_buffer()),
-            "bytes": sum(os.path.getsize(os.path.join(d, f)) for f in files)}
+    directory = paths.buffer_dir()
+    files = read_buffer_files()
+    size = 0
+    for name in files:
+        try:
+            size += os.path.getsize(os.path.join(directory, name))
+        except FileNotFoundError:
+            continue
+    return {"files": len(files), "records": sum(map(len, files.values())), "bytes": size}
 
 
 def buffer_session_counts() -> dict:
-    """{session: record count} for the T0 buffer, one entry per file.
-
-    A pass consolidates ONE session, so this is the count a window means anything
-    against: `buffer_counts()` totals every file in the directory and answers a
-    different question ("how much scratch is on disk").
-    """
-    d = paths.buffer_dir()
-    out = {}
-    for name in sorted(os.listdir(d)):
-        if not name.endswith(".jsonl"):
-            continue
-        out[name[:-6]] = len(read_buffer(name[:-6]))
-    return out
+    """Count T0 records by session file, independently of the consolidation scope."""
+    return {name[:-6]: len(rows) for name, rows in read_buffer_files().items()}
 
 
 def buffer_backlog() -> dict:
@@ -385,15 +402,7 @@ def refused_collision(text: str, threshold: float = REFUSED_DUP_THRESHOLD) -> tu
 def _with_candidate_lock(fn):
     @wraps(fn)
     def locked(*args, **kwargs):
-        # Lock a stable file, not the candidate inode being replaced or moved.
-        with open(os.path.join(paths.home(), ".candidate-write.lock"), "a+b") as lock:
-            if os.name == "nt":
-                import msvcrt
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        with _store_lock(".candidate-write.lock"):
             return fn(*args, **kwargs)
     return locked
 
@@ -1115,30 +1124,80 @@ def supersede(old_id: str, new_id: str) -> bool:
 
 
 # ------------------------------------------------------------ pruning -------
-def prune_buffer(older_than_hours: float = 0.0, session: str | None = None) -> dict:
-    """T0 reset: consumed scratch moves to archive. Nothing is deleted.
+def _archive_buffer_path(name: str) -> str:
+    directory = paths.archive_dir("buffer")
+    stem = time.strftime("%Y%m%d-") + name[:-6]
+    dest = os.path.join(directory, stem + ".jsonl")
+    n = 1
+    while os.path.exists(dest):
+        dest = os.path.join(directory, f"{stem}-{n}.jsonl")
+        n += 1
+    return dest
 
-    File-level and kind-blind by design. It answers "has this session's scratch been
-    dealt with?", which is the right question when the caller is an explicit human
-    command. It is the WRONG tool for a record-level decision, because a file holds
-    records of every kind and moving it takes them all: use prune_session() when a
-    record that no pass read must survive.
-    """
+
+def _replace_buffer_file(path: str, lines: list[bytes]) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".buffer-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.writelines(lines)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def archive_buffer_records(files: dict[str, list[dict]]) -> dict:
+    """Archive only matching snapshot rows; keep later captures and unread bytes."""
+    directory = paths.buffer_dir()
+    moved, count = [], 0
+    with _store_lock(".buffer-write.lock"):
+        for name, rows in files.items():
+            if not rows:
+                continue
+            wanted = Counter(json.dumps(row, sort_keys=True) for row in rows)
+            src = os.path.join(directory, name)
+            kept, archived = [], []
+            try:
+                with open(src, "rb") as fh:
+                    for line in fh:
+                        row = _buffer_record(line)
+                        key = json.dumps(row, sort_keys=True) if row is not None else None
+                        if wanted[key]:
+                            archived.append(line)
+                            wanted[key] -= 1
+                        else:
+                            kept.append(line)
+            except FileNotFoundError:
+                continue
+            if not archived:
+                continue
+            dest = _archive_buffer_path(name)
+            if kept:
+                # Publish the archive first: interruption can leave copies, not lost rows.
+                _replace_buffer_file(dest, archived)
+                _replace_buffer_file(src, kept)
+            else:
+                os.replace(src, dest)
+            moved.append(dest)
+            count += len(archived)
+    return {"moved": moved, "archived_records": count, "remaining": buffer_counts()}
+
+
+def prune_buffer(older_than_hours: float = 0.0, session: str | None = None) -> dict:
+    """Explicit file-level T0 reset. Unlike automatic pruning, it moves every row."""
     moved = []
-    d = paths.buffer_dir()
+    directory = paths.buffer_dir()
     cutoff = time.time() - older_than_hours * 3600
-    for name in sorted(os.listdir(d)):
-        if not name.endswith(".jsonl"):
-            continue
-        if session and name != session + ".jsonl":
-            continue
-        p = os.path.join(d, name)
-        if older_than_hours and os.path.getmtime(p) > cutoff:
-            continue
-        dest = os.path.join(paths.archive_dir("buffer"),
-                            time.strftime("%Y%m%d-") + name)
-        shutil.move(p, dest)
-        moved.append(dest)
+    with _store_lock(".buffer-write.lock"):
+        for name in sorted(os.listdir(directory)):
+            if not name.endswith(".jsonl") or (session and name != session + ".jsonl"):
+                continue
+            src = os.path.join(directory, name)
+            if older_than_hours and os.path.getmtime(src) > cutoff:
+                continue
+            dest = _archive_buffer_path(name)
+            shutil.move(src, dest)
+            moved.append(dest)
     return {"moved": moved, "remaining": buffer_counts()}
 
 

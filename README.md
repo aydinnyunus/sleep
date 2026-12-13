@@ -7,7 +7,7 @@
 Capture while agents work. Consolidate when they stop. Promote only what you approve.
 
 
-[![Tests](https://img.shields.io/badge/tests-177%20passing-c4f042?labelColor=111827&style=flat-square)](#install)
+[![Tests](https://img.shields.io/badge/tests-276%20passing-c4f042?labelColor=111827&style=flat-square)](#install)
 [![Python](https://img.shields.io/badge/python-3.10%2B-369eff?labelColor=111827&style=flat-square)](https://www.python.org/)
 [![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-0-ffcb47?labelColor=111827&style=flat-square)](#install)
 [![Agents](https://img.shields.io/badge/agent%20targets-9-a78bfa?labelColor=111827&style=flat-square)](#supported-agents)
@@ -28,14 +28,12 @@ Sleep adds a reviewable memory cycle to nine selectable coding-agent targets. It
 
 - **Automatic capture.** Hooks and the Pi extension collect useful observations while you work.
 - **Budgeted consolidation.** Sleep runs only after the record and time gates pass.
-- **A named consolidation window.** One pass is shown the newest 120 T0 records. A buffer
-  past that is never silent: `distill --dry-run` and the pass itself report how many records
-  fell outside the window, `status` says it before the next pass runs, and `doctor` reports
-  it as its own finding. Records outside the window are shown to no pass, and the
-  per-session prune holds back the kinds that are expensive to re-derive (preferences,
-  procedures, environment warnings) instead of moving them out of reach with the file, so
-  what leaves T0 is what a pass could have read. The count is printed instead of being
-  inferred from the proposal count.
+- **A named consolidation window.** One pass is shown the newest 120 T0 records per project.
+  A buffer past that is never silent: `distill --dry-run` and the pass itself report how many
+  records fell outside the window, `status` says it before the next pass runs, and `doctor`
+  reports it as its own finding. Records outside the window are shown to no pass and stay in
+  T0 for a later one; only the records a pass actually consumed leave the buffer. The count
+  is printed instead of being inferred from the proposal count.
 - **A pass that reads its own report.** `doctor` findings are not decoration: `sleep` and
   `nightly` score them, and a problem that gets worse while it waits (a backlog past the read
   window, an unconfirmed memory still being served as context) waives the `--min-interval` check
@@ -72,13 +70,14 @@ Sleep adds a reviewable memory cycle to nine selectable coding-agent targets. It
   (8 / 12), and an environment warning stays true long after nobody touched it (52 / 52). Every
   finding names the kind and the threshold it used, records without a known kind keep the old
   flat default, and nothing here drops or demotes anything.
-- **Kind-aware pruning.** `run_sleep` clears one session's records at a time, and a record whose
-  kind is expensive to re-derive is never dropped before a pass could have read it: when a
-  session's file is longer than the consolidation window, the preferences, procedures and
-  warnings older than the window stay in T0 while everything a pass could have read is archived.
-  The prune report carries `kept_count`, `kept_outside_window` and `read_window`, so the debt is
-  a number instead of an inference. `prune` with no `--session` still clears the whole buffer
-  under the old file-level rule, which is what an explicit clear-out means.
+- **Selective archive.** The automatic pass archives only what it consumed: the exact records a
+  project's model call returned proposals for, or answered `No proposals.` to. A record the
+  pass could not read (outside its project's window), could not attribute to a project, or that
+  belongs to a project whose model call failed stays in T0 for the next pass, so a partial
+  night never drains the buffer and never re-reads what it already archived. The pass report
+  carries `moved`, `archived_records` and `remaining` under `pruned`. `prune` with no
+  `--session` still clears the whole buffer under the file-level rule, which is what an
+  explicit clear-out means.
 - **Kind-aware promotion.** `promote` refuses to make an agent's reading of a *preference*
   permanent: a statement about what you want needs your own words, while a fact, procedure or
   warning is confirmed by the human running `promote` (you read it and chose it). The refusal
@@ -415,7 +414,7 @@ the host agent's own `omo -p` (used when an `omo` binary is on PATH), then `clau
 wins). A failed transport does not silently fall back. OmO uses its own default
 model unless `--model` or `SLEEP_MODEL` supplies an OmO model name. The
 `ANTHROPIC_MODEL` setting is only for Claude and HTTP.
-| `./sleep.py prune [--session <id>] [--older-than <hours>]` | Archive consumed T0 scratch, file-level: with `--session` only that session's records move, with no `--session` the whole buffer is cleared. This is the explicit clear-out, so it moves whole files and ignores kinds; the record-level rule that holds back the kinds no pass could reach belongs to the automatic pass (`run_sleep` prunes one session and reports `kept_count` / `kept_outside_window` / `read_window`) |
+| `./sleep.py prune [--session <id>] [--older-than <hours>]` | Archive consumed T0 scratch, file-level: with `--session` only that session's records move, with no `--session` the whole buffer is cleared. This is the explicit clear-out, so it moves whole files and ignores kinds; the selective rule that archives only the records a model call consumed belongs to the automatic pass (`run_sleep` reports `moved` / `archived_records` / `remaining` under `pruned`) |
 | `./sleep.py supersede <old> <new>` | Mark `<old>` invalid as of now and `<new>` valid as of now (`valid_until` / `valid_from`), so the window a memory was true is readable from the files |
 | `./sleep.py inject --project "$PWD"` | Print provisional context for the current project, newest first, each line dated |
 | `./sleep.py inject --project "$PWD" --query "..."` | Same, but rank records by overlap with the live request so the most relevant survive `--max` |
@@ -433,8 +432,8 @@ updates its served counters with an atomic candidate write and skips broken
 candidate files. These checks do not promote, edit, or delete historical memory.
 
 Consolidation shows up to 120 existing candidate summaries from the same project.
-Failed model calls do not write proposals; a mixed pass with unread records does
-not archive the whole buffer. Replay selects a task-relevant provisional context
+Failed model calls do not write proposals and archive nothing; a mixed pass
+archives only the records its successful projects consumed. Replay selects a task-relevant provisional context
 of at most 24 KiB. A failed arm or one without an answer makes the pair unscorable.
 If no pair completes, nightly writes a diagnostic report without advancing the
 replay clock or replacing the previous quality summary.
