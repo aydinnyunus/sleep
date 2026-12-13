@@ -23,7 +23,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const TRACE_LIMIT = 256 * 1024;
-const DISABLED = () => process.env.SLEEP_DISABLE === "1";
+const DISABLED = () => process.env.SLEEP_DISABLE === "1" || process.env.SLEEP_LLM_INVOKED === "1";
 
 const INSTALLED_REPO = "__SLEEP_REPO__";
 const INSTALLED_PYTHON = "__SLEEP_PYTHON__";

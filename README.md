@@ -411,9 +411,10 @@ The headless model call picks its transport by what exists on the machine, in th
 the host agent's own `omo -p` (used when an `omo` binary is on PATH), then `claude
 --bare --print`, then a direct HTTPS call to the endpoint in `~/.sleep/env` (needs both
 `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`). Force one with
-`SLEEP_LLM_TRANSPORT=omo|claude|http`. A transport that is not usable on this machine
-raises instead of silently falling back, and omo is never handed the gateway's model
-name: it routes through its own config, so only `SLEEP_MODEL` reaches it.
+`SLEEP_LLM_TRANSPORT=omo|claude|http` in the shell or `~/.sleep/env` (the shell
+wins). A failed transport does not silently fall back. OmO uses its own default
+model unless `--model` or `SLEEP_MODEL` supplies an OmO model name. The
+`ANTHROPIC_MODEL` setting is only for Claude and HTTP.
 | `./sleep.py prune [--session <id>] [--older-than <hours>]` | Archive consumed T0 scratch, file-level: with `--session` only that session's records move, with no `--session` the whole buffer is cleared. This is the explicit clear-out, so it moves whole files and ignores kinds; the record-level rule that holds back the kinds no pass could reach belongs to the automatic pass (`run_sleep` prunes one session and reports `kept_count` / `kept_outside_window` / `read_window`) |
 | `./sleep.py supersede <old> <new>` | Mark `<old>` invalid as of now and `<new>` valid as of now (`valid_until` / `valid_from`), so the window a memory was true is readable from the files |
 | `./sleep.py inject --project "$PWD"` | Print provisional context for the current project, newest first, each line dated |
@@ -422,6 +423,21 @@ name: it routes through its own config, so only `SLEEP_MODEL` reaches it.
 | `./sleep.py inject --project "$PWD" --topic deploy` | Only records whose `tags` carry that topic (an index lookup, not a keyword search) |
 
 Run `./sleep.py <command> --help` for command-specific options.
+
+## Capture and replay hygiene
+
+Sleep does not capture its own model calls or serve its raw runner prompts as
+memory. `mine` looks for recurring preference language in repeated user text;
+repetition alone does not turn a one-off command into a preference. `inject`
+updates its served counters with an atomic candidate write and skips broken
+candidate files. These checks do not promote, edit, or delete historical memory.
+
+Consolidation shows up to 120 existing candidate summaries from the same project.
+Failed model calls do not write proposals; a mixed pass with unread records does
+not archive the whole buffer. Replay selects a task-relevant provisional context
+of at most 24 KiB. A failed arm or one without an answer makes the pair unscorable.
+If no pair completes, nightly writes a diagnostic report without advancing the
+replay clock or replacing the previous quality summary.
 
 ## Supported agents
 

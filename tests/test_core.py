@@ -407,6 +407,29 @@ class T(unittest.TestCase):
         self.assertEqual(rows[0]["rediscovered"], 0)
         self.assertEqual(rows[0]["threshold_weeks"], 6.5)
 
+    def test_failed_injection_replace_preserves_record_and_cleans_temp_file(self):
+        from pathlib import Path
+        from unittest import mock
+
+        cid = self._record("The deploy window starts on Monday morning", "fact", 1)
+        directory = Path(paths.candidates_dir())
+        candidate = directory / (cid + ".md")
+        before = candidate.read_bytes()
+        with mock.patch.object(store.os, "replace", side_effect=OSError("failed replace")):
+            self.assertEqual(store.record_injection([cid]), 0)
+        self.assertEqual(candidate.read_bytes(), before)
+        self.assertEqual(list(directory.iterdir()), [candidate])
+
+    def test_injection_does_not_rewrite_bodyless_candidate(self):
+        from pathlib import Path
+
+        candidate = Path(paths.candidates_dir()) / "c-empty.md"
+        before = b"---\nid: c-empty\nstatus: provisional\n---\n"
+        candidate.write_bytes(before)
+        self.assertEqual(store.record_injection(["c-empty"]), 0)
+        self.assertEqual(candidate.read_bytes(), before)
+        self.assertIsNone(store.get_candidate("c-empty"))
+
     def test_a_candidate_without_an_id_is_skipped_not_fatal(self):
         # A half-written candidate (no id) cannot be addressed by any verb, and the
         # nightly pass died on it: one such file raised KeyError inside add_candidate

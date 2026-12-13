@@ -33,7 +33,7 @@ import { createRequire } from "node:module";
 
 const TRACE_LIMIT = 256 * 1024;
 const PROVISIONAL_TYPE = "sleep-provisional-memory";
-const DISABLED = () => process.env.SLEEP_DISABLE === "1";
+const DISABLED = () => process.env.SLEEP_DISABLE === "1" || process.env.SLEEP_LLM_INVOKED === "1";
 
 /**
  * Find the repo root. The engine loads us through the ~/.omo/agent/extensions/sleep symlink; if the

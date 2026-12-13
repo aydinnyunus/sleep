@@ -8,6 +8,7 @@
 set +e
 umask 077
 [ "${SLEEP_DISABLE:-0}" = "1" ] && exit 0
+[ "${SLEEP_LLM_INVOKED:-0}" = "1" ] && exit 0
 SLEEPCTL="${SLEEPCTL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/sleep.py}"
 [ -x "$SLEEPCTL" ] || exit 0
 SLEEP_HOME="${SLEEP_HOME:-$HOME/.sleep}"

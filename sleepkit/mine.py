@@ -26,6 +26,15 @@ MAX_CHARS = 2000
 MIN_SESSIONS = 2
 
 _PUNCT = re.compile(r"[\s\u00a0]+")
+# Repetition alone also finds task-local responses and commands. Require language
+# that makes the request recurring, not a longer minimum length.
+_DURABLE = re.compile(
+    r"\b(?:always|never|prefer(?:s|ence)?|instead of|by default|every time|whenever|"
+    r"from now on|when(?:ever)? (?:you|i)|her zaman|asla|varsayılan|bundan sonra|"
+    r"tercih|her (?:sefer|defa)|\w+(?:dığında|diğinde|duğunda|düğünde|tığında|tiğinde|tuğunda|tüğünde))\b",
+    re.IGNORECASE,
+)
+
 
 
 def corpus() -> list:
@@ -89,14 +98,14 @@ def instructions(records=None, min_sessions: int = MIN_SESSIONS,
         if rec.get("source") != "user" or rec.get("relayed"):
             continue
         text = (rec.get("text") or "").strip()
-        if safety.relay_reason(text):
+        if safety.is_pipeline_payload(text) or safety.relay_reason(text):
             # Records captured before store.capture stamped them carry no flag, so the
             # shape test runs again over history: the archive is mostly probe traffic.
             continue
         if len(text) < min_chars or len(text) > max_chars:
             continue
         normalized = normalize(text)
-        if not normalized:
+        if not normalized or text.startswith("/") or not _DURABLE.search(normalized):
             continue
         cwd = (rec.get("cwd") or "").strip()
         project = os.path.realpath(os.path.abspath(cwd)) if cwd else ""

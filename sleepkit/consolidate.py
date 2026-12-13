@@ -74,9 +74,16 @@ def _window_warning(skipped: int, total: int) -> str:
             "not read or pruned" % (skipped, total, BUFFER_WINDOW))
 
 
-def existing_pool() -> str:
+def existing_pool(origin: str) -> str:
     lines = []
-    for c in store.list_candidates(with_body=True):
+    project = os.path.realpath(origin)
+    for c in reversed(store.list_candidates(with_body=True)):
+        if c.get("status") not in ("provisional", "refused") or not c.get("cwd"):
+            continue
+        if os.path.realpath(c["cwd"]) != project or safety.is_pipeline_payload(c["_body"]):
+            continue
+        if len(lines) >= BUFFER_WINDOW:
+            break
         lines.append("- id=%s status=%s :: %s" % (c.get("id"), c.get("status"),
                                                   c.get("_body", "").replace("\n", " ")[:160]))
     return "\n".join(lines)
@@ -148,13 +155,17 @@ def _consolidate_project(recs, origin, session, model, budget, prompt_file) -> d
         "Wake-phase observations from this session (T0 buffer):\n\n%s\n\n"
         "Already-known memory (do NOT restate these; only supersede or add):\n\n%s\n\n"
         "Emit your proposals now, to stdout, in the format from the output contract."
-        % (_fmt_buffer(recs), existing_pool() or "(none)"))
+        % (_fmt_buffer(recs), existing_pool(origin) or "(none)"))
     # Read-only on purpose. Proposals arrive on stdout and become candidates only
     # after ingest_records() has applied the gates, so a run that goes wrong cannot
     # leave files behind that anything later trusts.
     res = llm.run(system_prompt_file=pf, user_prompt=user,
                   add_dirs=[paths.buffer_dir()],
                   allowed_tools="Read", model=model, budget_usd=budget)
+    if res["exit"] != 0:
+        return {"ok": False, "llm_exit": res["exit"], "proposals": 0, "accepted": 0,
+                "refused": [], "accepted_ids": [], "consumed": False,
+                "llm_tail": safety.redact(res["stderr"][-400:])[0]}
     _blocks, how = split_blocks(res["stdout"] or "")
     ing = ingest_records(parse_stdout(res["stdout"] or ""), session=session or "",
                          cwd=origin)
@@ -174,16 +185,14 @@ def _consolidate_project(recs, origin, session, model, budget, prompt_file) -> d
     # a model that echoes back a credential must not have it filed in plain text.
     ing["llm_tail"] = safety.redact((res["stdout"] or "")[-400:])[0]
     ing["consumed"] = bool(res["exit"] == 0 and ing["proposals"])
-    if res["exit"] != 0:
-        ing["ok"] = False
     return ing
 
 
 def distill(session: str | None = None, model: str | None = None,
             budget: float = 0.5, prompt_file: str | None = None,
             dry_run: bool = False) -> dict:
-    model = llm.resolve_model(model)
-    recs = store.read_buffer(session)
+    recs = [r for r in store.read_buffer(session)
+            if not safety.is_pipeline_payload(r.get("text", ""))]
     if not recs:
         return {"ok": True, "reason": "buffer empty", "proposals": 0, "accepted": 0,
                 "consumed": False}
@@ -239,6 +248,7 @@ def distill(session: str | None = None, model: str | None = None,
             ing["consumed"] = ing["consumed"] or sub["consumed"]
         if any_bad:
             ing["ok"] = False
+        ing["consumed"] = all(sub["consumed"] for sub in ing["per_project"])
     ing["buffer_records"] = len(recs)
     ing["unaddressed"] = len(unaddressed)
     # Records the pass was never shown. Not an error and not a bug on its own; the point
@@ -635,13 +645,15 @@ def run_sleep(session=None, model=None, budget_usd=1.0, min_records=3,
         # oldest records with it, and those are exactly the records no pass read. The
         # session is the one this pass consolidated; with no session given, the buffer
         # is cleared as a whole under the old file-level rule.
-        if result.get("consumed"):
+        if (result.get("consumed") and not result.get("unaddressed")
+                and (session or not result.get("outside_window"))):
             if session:
                 result["pruned"] = store.prune_session(session)
             else:
                 result["pruned"] = store.prune_buffer(older_than_hours=0.0)
         else:
-            result["pruned"] = {"skipped": True, "reason": "no proposals consumed"}
+            result["pruned"] = {"skipped": True, "reason": (
+                "unread records remain" if result.get("consumed") else "no proposals consumed")}
         result["action"] = "ran"
         return result
     finally:
