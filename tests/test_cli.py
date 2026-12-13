@@ -512,7 +512,7 @@ class StatusShowInject(Sandbox):
     def test_inject_without_a_query_is_newest_first_and_keeps_the_frame(self):
         self.seed_candidate("colder", "An older provisional fact about deployments.",
                             cwd=self.proj_a)
-        newer = self.write(os.path.join(self.sleep_home, "candidates", "newer.md"),
+        newer = self.write(os.path.join(self.sleep_home, "candidates", "cnewer.md"),
                            "---\nid: cnewer\nts: 2099-01-01T00:00:00+0300\nsource: agent\n"
                            "trust: observed\nkind: fact\nstatus: provisional\n"
                            "session: s\ncwd: %s\ntags: \nevidence: \nsupersedes: \n"
@@ -522,6 +522,16 @@ class StatusShowInject(Sandbox):
         got = self.cli("inject", "--project", self.proj_a, "--max", "1")
         self.assertIn("much newer provisional fact", got.stdout)
         self.assertNotIn("older provisional fact", got.stdout)
+
+    def test_inject_hides_pipeline_payload_but_keeps_notes_that_quote_it(self):
+        leak = self.seed_candidate("c-leak", "<instructions>\n# Replay task runner (layer 3 measurement)\nInternal payload", cwd=self.proj_a)
+        before = self.read(leak)
+        self.seed_candidate("c-note", "The renderer emits a `<provisional-memory>` frame.", cwd=self.proj_a)
+        got = self.cli("inject", "--project", self.proj_a)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertNotIn("Internal payload", got.stdout)
+        self.assertIn("The renderer emits", got.stdout)
+        self.assertEqual(self.read(leak), before)
 
     def test_inject_max_caps_the_block_but_keeps_the_frame(self):
         self.seed_candidate("cmax1", "First provisional line for the max test.",
@@ -1579,6 +1589,17 @@ class HookBoundary(Sandbox):
         self.assertEqual(recs[0]["kind"], "preference")
         self.assertEqual(recs[0]["tags"], "hook:userprompt")
 
+    def test_capture_hook_ignores_replay_and_internal_model_calls(self):
+        hook = os.path.join(HOOKS, "sleep-capture.sh")
+        payload = {"session_id": "internal", "cwd": self.proj_a}
+        for prompt, env in (
+            ("<instructions>\n# Replay task runner (layer 3 measurement)\nInstructions", {}),
+            ("a normal-looking observation", {"SLEEP_LLM_INVOKED": "1"}),
+        ):
+            got = self.bash(hook, stdin=json.dumps(dict(payload, prompt=prompt)), **env)
+            self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(self.buffer_names(), [])
+
     def test_posttool_hook_records_a_tool_trace_as_agent_provenance(self):
         self.cli("status")
         touched = os.path.join(self.proj_b, "app.py")
@@ -2582,6 +2603,25 @@ class Unattended(Sandbox):
         self.assertIn("not measured: no provisional memory reached the on-runs", res.stdout)
         self.assertNotIn("helped", res.stdout)
 
+    def test_failed_or_empty_replay_arm_does_not_measure_a_pair(self):
+        self.seed_candidate("c-mem-1", self.ON)
+        for on, should_fail in (("", False), (self.ON, True)):
+            with self.subTest(should_fail=should_fail):
+                model = self.fake_claude_named("fake-claude-partial", FAKE_CLAUDE.replace(
+                    'print(json.dumps', 'if key == "SLEEP_FAKE_ON" and ' + str(should_fail)
+                    + ': sys.exit(1)\nprint(json.dumps'))
+                got = self.cli("nightly", "--min-records", "99", "--replay-tasks", self.tasks_file(),
+                               "--replay-limit", "1", CLAUDE_BIN=model,
+                               SLEEP_FAKE_OFF=self.OFF, SLEEP_FAKE_ON=on)
+                info = json.loads(got.stdout)["replay"]
+                self.assertTrue(info["failed"], info)
+                report = self.read(info["report"])
+                self.assertIn("not measured: incomplete pair", report)
+                self.assertNotIn("hurt x", report)
+                state = os.path.join(self.sleep_home, "state.json")
+                self.assertNotIn("last_replay", self.read_json(state))
+                self.assertNotIn("replay_quality", self.read_json(state))
+
     def test_replay_dry_run_flags_a_task_it_cannot_measure(self):
         res = self.cli("replay", "--tasks", self.tasks_file(measurable=False))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -2629,7 +2669,7 @@ class Unattended(Sandbox):
         q = doc["replay"].get("quality") or {}
         self.assertTrue(q.get("ran"), q)
         self.assertGreaterEqual(q.get("samples"), 1, q)
-        self.assertEqual(q.get("helpful"), doc["replay"]["verdict_tally"].get("helps", 0), q)
+        self.assertEqual(q.get("helpful"), doc["replay"]["verdict_tally"].get("helped", 0), q)
         line = doc["replay"].get("quality_line")
         self.assertTrue(line.startswith("memory quality:"), line)
         self.assertIn("helps", line, line)
@@ -3124,6 +3164,13 @@ class Mined(Sandbox):
         self.assertEqual(len(first["emitted"]), 1)
         self.assertEqual(second["emitted"], [], json.dumps(second, indent=2))
         self.assertEqual(len(second["already_there"]), 1, json.dumps(second, indent=2))
+
+    def test_repeated_one_off_commands_are_not_preferences(self):
+        for session in ("s-first", "s-second"):
+            self.assertEqual(self.say("commitle ve pushla", session).returncode, 0)
+            self.assertEqual(self.say("Kod incelerken her zaman riski önce yaz", session).returncode, 0)
+        rep = json.loads(self.cli("mine", "--dry-run").stdout)
+        self.assertEqual(rep["instructions"], 1, rep)
 
     def test_probe_traffic_is_never_mined(self):
         self.say(self.PROBE, "s-probe-1")

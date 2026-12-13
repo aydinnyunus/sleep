@@ -17,6 +17,19 @@ from __future__ import annotations
 import os
 import re
 
+# Anchored to the actual wrappers. A project note that merely quotes a marker
+# is not a pipeline payload and stays available for review.
+_PIPELINE_PAYLOAD = re.compile(
+    r"\A(?:<provisional-memory(?=[\s>])|<sleep-internal-instructions(?=[\s>])|"
+    r"<instructions>\s*(?:#\s*|You are the )?"
+    r"(?:Sleep consolidation|Replay task runner|Contradiction adjudicator)\b)"
+)
+
+
+def is_pipeline_payload(text: str) -> bool:
+    return bool(_PIPELINE_PAYLOAD.match(text.lstrip()))
+
+
 SOURCES = ("user", "agent", "inferred")
 TRUSTS = ("verified", "observed", "speculative")
 

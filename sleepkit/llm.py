@@ -100,7 +100,8 @@ def resolve_transport(model_transport: str | None = None) -> str:
     requested transport that is not eligible raises rather than silently falling back,
     because an operator who pinned one wants to hear that it is not usable here.
     """
-    forced = (model_transport or os.environ.get("SLEEP_LLM_TRANSPORT") or "").strip().lower()
+    forced = (model_transport or os.environ.get("SLEEP_LLM_TRANSPORT") or
+              _env_file_values().get("SLEEP_LLM_TRANSPORT", "")).strip().lower()
     if forced:
         if forced not in TRANSPORTS:
             raise ValueError("unknown SLEEP_LLM_TRANSPORT %r (one of %s)"
@@ -222,7 +223,13 @@ def omo_model(explicit: str | None = None) -> str | None:
     """
     if explicit:
         return explicit
-    return os.environ.get("SLEEP_MODEL") or None
+    return os.environ.get("SLEEP_MODEL") or _env_file_values().get("SLEEP_MODEL") or None
+
+
+def effective_model(model: str | None = None) -> str:
+    if resolve_transport() == "omo":
+        return omo_model(model) or "OmO default"
+    return resolve_model(model)
 
 
 def _run_omo(system_prompt_file: str, user_prompt: str, model: str | None,
@@ -241,23 +248,20 @@ def _run_omo(system_prompt_file: str, user_prompt: str, model: str | None,
         system = open(system_prompt_file, encoding="utf-8").read()
     except OSError as exc:
         return {"argv": [], "exit": 2, "stdout": "", "stderr": "system prompt unreadable: %s" % exc, "json": None}
-    prompt = "<instructions>\n%s\n</instructions>\n\n%s" % (system.strip(), user_prompt)
-    # Measured argv shape on this machine: the prompt is positional and the flags may
-    # precede it. omo also warns on stderr about stdin, which is harmless here.
+    prompt = "<sleep-internal-instructions>\n%s\n</sleep-internal-instructions>\n\n%s" % (system.strip(), user_prompt)
     argv = [exe, "-p"]
     if model:
         argv += ["--model", model]
-    argv.append(prompt)
     root = os.path.dirname(os.path.dirname(os.path.abspath(paths.__file__)))
     env = auth_env()
-    env.setdefault("SLEEP_LLM_INVOKED", "1")   # a nested call must not re-trigger sleep
+    env["SLEEP_LLM_INVOKED"] = "1"   # a nested call must not re-trigger sleep
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s,
+        proc = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=timeout_s,
                               env=env, cwd=root)
         out, err, code = proc.stdout, proc.stderr, proc.returncode
     except (subprocess.TimeoutExpired, OSError) as exc:
         out, err, code = "", str(exc)[:400], 124
-    return {"argv": argv[:3], "exit": code, "stdout": out, "stderr": err, "json": None}
+    return {"argv": argv, "exit": code, "stdout": out, "stderr": err, "json": None}
 
 
 def _run_http(system_prompt_file: str, user_prompt: str, model: str,
@@ -291,7 +295,7 @@ def _run_http(system_prompt_file: str, user_prompt: str, model: str,
             raw = resp.read().decode("utf-8", "replace")
             code = resp.status
     except urllib.error.HTTPError as exc:
-        return {"argv": [url], "exit": exc.code, "stdout": exc.read().decode("utf-8", "replace")[:4000],
+        return {"argv": [url], "exit": exc.code, "stdout": "",
                 "stderr": "HTTP %s" % exc.code, "json": None}
     except Exception as exc:
         return {"argv": [url], "exit": 1, "stdout": "", "stderr": str(exc)[:400], "json": None}
@@ -314,8 +318,8 @@ def _run_http(system_prompt_file: str, user_prompt: str, model: str,
                 msg = (choice or {}).get("message") or {}
                 if isinstance(msg, dict):
                     text += msg.get("content") or ""
-    out = text or raw
-    res = {"argv": [url], "exit": code, "stdout": out, "stderr": "", "json": None,
+    res = {"argv": [url], "exit": 0 if 200 <= code < 300 and text.strip() else 1,
+           "stdout": text, "stderr": "" if text.strip() else "HTTP response had no answer", "json": None,
            "usage": usage}
     if output_format == "json":
         # Callers that asked for JSON expect the same wrapper the CLI path produces, so
@@ -359,6 +363,7 @@ def run(system_prompt_file: str, user_prompt: str, add_dirs: list[str],
     argv += ["--allowed-tools", allowed_tools]
     argv += list(extra or [])
     env = auth_env()
+    env["SLEEP_LLM_INVOKED"] = "1"
     env["CLAUDE_SELF_IMPROVE_ACTIVE"] = "1"   # do not trigger the other pipeline
     env.pop("CLAUDE_CODE_ENTRYPOINT", None)
     try:

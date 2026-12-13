@@ -463,13 +463,13 @@ def cmd_replay(a) -> int:
         "yes" if rep.get("treatment_delivered")
         else "NO - both arms ran the same prompt, so nothing was measured"))
     for r in rep["rows"]:
-        _p("  %-16s %-46s criteria %-9s turns %s->%s  drift %.2f" % (
+        _p("  %-16s %-46s criteria %-9s turns %s->%s  drift %s" % (
             r["id"], r["verdict"], replay_mod.criteria_cell(r),
-            r["off"].get("num_turns"), r["on"].get("num_turns"), r["answer_drift"]))
+            r["off"].get("num_turns"), r["on"].get("num_turns"), replay_mod.drift_cell(r)))
     tally = rep.get("verdict_tally") or {}
     if tally:
         _p("  tally: " + ", ".join("%s x%d" % (k, tally[k]) for k in sorted(tally)))
-    return 0
+    return 3 if rep["samples"] and not rep["complete_pairs"] else 0
 
 
 def cmd_nightly(a) -> int:
@@ -628,7 +628,8 @@ def cmd_inject(a) -> int:
     topic = getattr(a, "topic", "") or ""
     pool = [c for c in store.list_candidates(status="provisional", with_body=True)
             if _within_project(c.get("cwd", ""), a.project)
-            and store.matches_topic(c, topic)]
+            and store.matches_topic(c, topic)
+            and not safety.is_pipeline_payload(c["_body"])]
     full = bool(getattr(a, "full", False))
     recs = []
     served = []
@@ -855,7 +856,5 @@ def main(argv=None) -> int:
     for k, v in llm.env_overrides(paths.env_file()).items():
         if k in ("SLEEP_MEMORY_DIR", "SLEEP_MODEL"):
             os.environ.setdefault(k, v)
-    if hasattr(a, "model"):
-        a.model = llm.resolve_model(getattr(a, "model", None))
     paths.home()
     return a.fn(a)

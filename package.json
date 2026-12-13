@@ -31,6 +31,8 @@
     "sleep.py",
     "sleepkit/*.py",
     "prompts/consolidate.md",
+    "prompts/contradiction-check.md",
+    "prompts/replay-task.md",
     "replay/tasks.json",
     "README.md",
     "docs/EVIDENCE.md",

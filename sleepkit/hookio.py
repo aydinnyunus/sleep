@@ -10,7 +10,7 @@ import json
 import os
 import sys
 
-from . import paths, store
+from . import paths, safety, store
 
 MAX_CHARS = 8000
 FIRE_LOG_LIMIT = 256 * 1024
@@ -79,23 +79,13 @@ def provenance(payload: dict) -> str:
     return "user" if str(marker) in _HUMAN_PI_SOURCES else "inferred"
 
 
-# Sleep's own injected context returns through the same hook as a typed prompt, so
-# markers, not provenance, tell the pipeline's scaffolding apart from the person.
-_PIPELINE_MARKERS = ("<provisional-memory",)
-
-
-def _is_pipeline_block(text: str) -> bool:
-    """True when this prompt is context sleep injected, not the person speaking."""
-    head = text.lstrip()
-    if any(marker in head for marker in _PIPELINE_MARKERS):
-        return True
-    return head.startswith("<instructions>") and "Sleep consolidation" in head
-
 def capture_from_stdin(stdin=None, kind: str = "preference",
                        tags: tuple[str, ...] = ("hook:userprompt",)) -> tuple[str, str]:
     """Returns (outcome, detail); outcome is captured|refused|quarantined|ignored."""
     stream = stdin if stdin is not None else sys.stdin
     raw = _drain(stream, "userprompt")
+    if os.environ.get("SLEEP_LLM_INVOKED") == "1":
+        return "ignored", "internal Sleep model call"
     try:
         payload = json.loads(raw)
     except Exception:
@@ -107,7 +97,7 @@ def capture_from_stdin(stdin=None, kind: str = "preference",
         return "ignored", "no user text in payload"
     if len(text) > MAX_CHARS:
         return "ignored", "payload too large"
-    if _is_pipeline_block(text):
+    if safety.is_pipeline_payload(text):
         return "ignored", "pipeline-injected context, not the user"
     ok, detail = store.capture(text, kind=kind, source=provenance(payload),
                                session=str(payload.get("session_id") or ""),
@@ -164,6 +154,8 @@ def capture_tool_from_stdin(stdin=None) -> tuple[str, str]:
     that provenance just because a hook delivered it."""
     stream = stdin if stdin is not None else sys.stdin
     raw = _drain(stream, "posttool")
+    if os.environ.get("SLEEP_LLM_INVOKED") == "1":
+        return "ignored", "internal Sleep model call"
     try:
         payload = json.loads(raw)
     except Exception:

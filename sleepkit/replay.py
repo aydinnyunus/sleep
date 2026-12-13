@@ -42,17 +42,32 @@ def _sandbox(tid: str, condition: str) -> str:
     return d
 
 
-def _context_block(tasks_dir: str) -> str:
-    """The treatment: provisional memory, framed as context, never as rules."""
+CONTEXT_BYTES = 24 * 1024
+
+
+def _context_block(query: str) -> str:
+    from . import store
+
+    tokens = store._tokens(query)
+    pool = sorted(store_candidates(), key=lambda c: (
+        len(tokens & store._tokens(c["_body"])), c.get("ts", ""), c["id"]), reverse=True)
+    head = '<provisional-memory unverified="true">\n'
+    tail = '</provisional-memory>\n'
+    remaining = CONTEXT_BYTES - len(head) - len(tail)
     recs = []
-    for c in store_candidates():
-        recs.append(safety.render_for_context({
-            "text": c.get("_body", ""), "source": c.get("source", "inferred"),
-            "trust": c.get("trust", "speculative")}))
-    if not recs:
-        return ""
-    return ("<provisional-memory unverified=\"true\">\n" + "\n".join(recs) +
-            "\n</provisional-memory>\n")
+    for c in pool:
+        body = c["_body"]
+        if safety.is_pipeline_payload(body):
+            continue
+        source, trust = c.get("source"), c.get("trust")
+        if (source, trust) != ("user", "verified"):
+            body, _ = safety.mask_unverified_targets(body)
+        line = safety.render_for_context({"text": body, "source": source, "trust": trust}) + "\n"
+        size = len(line.encode("utf-8"))
+        if size <= remaining:
+            recs.append(line)
+            remaining -= size
+    return head + "".join(recs) + tail if recs else ""
 
 
 def store_candidates():
@@ -75,6 +90,8 @@ def answer_text(res: dict) -> str:
                 value = item.get(key)
                 if isinstance(value, str) and value.strip():
                     return value.strip()
+    if res.get("json") is not None:
+        return ""
     return (res.get("stdout") or "").strip()
 
 
@@ -159,7 +176,13 @@ def _tally(rows: list) -> dict:
     return out
 
 
+def answered(sample: dict) -> bool:
+    return sample.get("exit") == 0 and bool(sample.get("answer", "").strip())
+
+
 def criteria_cell(row: dict) -> str:
+    if row.get("complete") is False:
+        return "n/a"
     off, on = row["criteria_off"], row["criteria_on"]
     if not off.get("measurable") or not on.get("measurable"):
         return "n/a"
@@ -227,14 +250,13 @@ def run_task(task: dict, condition: str, memory_text: str, model: str,
 
 def run_suite(tasks_path: str = DEFAULT_TASKS, limit: int = 3, model: str | None = None,
               budget: float = 0.50, timeout_s: int = 600) -> dict:
-    model = llm.resolve_model(model)
-    tasks = [t for t in load_tasks(tasks_path) if "skipped" not in t][:limit]
-    skipped = [t for t in load_tasks(tasks_path) if "skipped" in t]
-    memory_text = _context_block("")
-    treatment = bool(memory_text.strip())
+    all_tasks = load_tasks(tasks_path)
+    tasks = [t for t in all_tasks if "skipped" not in t][:limit]
+    skipped = [t for t in all_tasks if "skipped" in t]
     rows = []
     arm_budget = budget / 2.0
     for t in tasks:
+        memory_text = _context_block(t["prompt"])
         off = run_task(t, "off", "", model, arm_budget, timeout_s)
         on = run_task(t, "on", memory_text, model, arm_budget, timeout_s)
         delta = {}
@@ -242,18 +264,23 @@ def run_suite(tasks_path: str = DEFAULT_TASKS, limit: int = 3, model: str | None
             a, b = off.get(k), on.get(k)
             if isinstance(a, (int, float)) and isinstance(b, (int, float)):
                 delta[k] = round(b - a, 4)
-        check_off = criteria_check(t, off["answer"])
-        check_on = criteria_check(t, on["answer"])
+        complete = answered(off) and answered(on)
+        check_off = criteria_check(t, off["answer"]) if answered(off) else {"measurable": False}
+        check_on = criteria_check(t, on["answer"]) if answered(on) else {"measurable": False}
+        treatment = bool(memory_text)
         rows.append({"id": t["id"], "criteria": t.get("criteria", ""),
                      "off": off, "on": on, "delta": delta,
                      "criteria_off": check_off, "criteria_on": check_on,
-                     "answer_drift": answer_drift(off["answer"], on["answer"]),
-                     "verdict": verdict(check_off, check_on, treatment)})
+                     "answer_drift": answer_drift(off["answer"], on["answer"]) if complete else None,
+                     "complete": complete, "treatment_delivered": treatment,
+                     "verdict": (verdict(check_off, check_on, treatment) if complete
+                                 else "not measured: incomplete pair")})
     samples = [r[c] for r in rows for c in ("off", "on")]
-    rep = {"ts": paths.now(), "model": model, "budget_per_task": budget,
-           "answered": sum(1 for s in samples if s.get("exit") == 0),
+    rep = {"ts": paths.now(), "model": llm.effective_model(model), "budget_per_task": budget,
+           "answered": sum(answered(s) for s in samples),
+           "complete_pairs": sum(r["complete"] for r in rows),
            "samples": len(samples),
-           "treatment_delivered": treatment,
+           "treatment_delivered": any(r["treatment_delivered"] for r in rows),
            "provisional_candidates": len(store_candidates()),
            "verdict_tally": _tally(rows),
            "skipped": [{"id": s.get("id"), "reason": s["skipped"]} for s in skipped],
@@ -293,9 +320,10 @@ def record_quality(rep: dict) -> dict:
     """
     tally = rep.get("verdict_tally") or {}
     summary = {"ran": paths.now(), "tally": tally,
-               "helpful": tally.get("helps", 0),
-               "harmed": tally.get("hurts", 0),
-               "tie": tally.get("tie", 0),
+               "helpful": tally.get("helped", 0),
+               "harmed": tally.get("hurt", 0),
+               "tie": sum(n for key, n in tally.items() if key.startswith("tie:")),
+               "complete_pairs": rep["complete_pairs"],
                "samples": rep.get("samples", 0),
                "answered": rep.get("answered", 0),
                "treatment_delivered": bool(rep.get("treatment_delivered"))}
@@ -318,6 +346,8 @@ def quality_line(state: dict | None = None) -> str:
     age = consolidate.hours_since(q.get("ran"))
     when = "just now" if age is None or age < 1 else (
         "%.0fh ago" % age if age < 48 else "%.0fd ago" % (age / 24.0))
+    if "complete_pairs" not in q and q.get("answered") != q.get("samples"):
+        return "memory quality: last pass (%s) was incomplete; no valid comparison" % when
     if not q.get("treatment_delivered"):
         return ("memory quality: last pass (%s) delivered no treatment, so it measured "
                 "nothing" % when)
@@ -355,19 +385,24 @@ def nightly(tasks_path: str = DEFAULT_TASKS, model: str | None = None, budget: f
     except (OSError, ValueError) as exc:
         return {"failed": True, "attempted": paths.now(),
                 "reason": "%s: %s" % (type(exc).__name__, exc)}
-    if rep["samples"] and not rep["answered"]:
-        # Every sample exited non-zero, so the CLI answered nothing and there is no
-        # measurement to date. Stamping the clock anyway would hide that for a week and
-        # leave a report full of "tie: both missed" that reads like a result.
-        first = rep["rows"][0]["off"] if rep["rows"] else {}
-        return {"failed": True, "attempted": paths.now(), "report": report,
-                "reason": "no model call answered: 0/%d samples exited 0; first answer "
-                          "began %r" % (rep["samples"], (first.get("answer") or "")[:80])}
+    if not rep["samples"]:
+        return {"skipped": True, "reason": "no runnable replay tasks", "report": report,
+                "quality_line": quality_line()}
+    if not rep["complete_pairs"]:
+        reason = "no complete replay pair: %d/%d arms answered" % (rep["answered"], rep["samples"])
+        if not rep["answered"]:
+            reason = "no model call answered; " + reason
+        return {"failed": True, "attempted": paths.now(), "report": report, "reason": reason}
     summary = record_quality(rep)
     return {"ran": True, "report": report, "clock": mark_replayed(),
             "treatment_delivered": rep.get("treatment_delivered"),
             "verdict_tally": rep.get("verdict_tally"),
             "quality": summary, "quality_line": quality_line()}
+
+
+def drift_cell(row: dict) -> str:
+    drift = row["answer_drift"]
+    return "n/a" if drift is None else "%.2f" % drift
 
 
 def write_report(rep: dict) -> str:
@@ -384,10 +419,10 @@ def write_report(rep: dict) -> str:
          "|---|---|---|---|---|---|---|"]
     for r in rep["rows"]:
         o, n = r["off"], r["on"]
-        L.append("| %s | %s | %s | %s/%s | %s/%s | %s/%s | %.2f |" % (
+        L.append("| %s | %s | %s | %s/%s | %s/%s | %s/%s | %s |" % (
             r["id"], r["verdict"], criteria_cell(r), o["exit"], n["exit"],
             o.get("num_turns"), n.get("num_turns"),
-            o.get("total_cost_usd"), n.get("total_cost_usd"), r["answer_drift"]))
+            o.get("total_cost_usd"), n.get("total_cost_usd"), drift_cell(r)))
     tally = rep.get("verdict_tally") or {}
     if tally:
         L += ["", "tally: " + ", ".join("%s x%d" % (k, tally[k]) for k in sorted(tally))]

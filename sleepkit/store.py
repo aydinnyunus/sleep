@@ -16,8 +16,10 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 from datetime import datetime, timedelta
+from functools import wraps
 
 from . import paths, safety
 
@@ -196,6 +198,8 @@ def capture(text: str, kind: str = "fact", source: str = "agent", session: str =
     text = (text or "").strip()
     if not text:
         return False, "empty"
+    if safety.is_pipeline_payload(text):
+        return False, "internal Sleep payload, not memory"
     if kind not in KINDS:
         return False, "unknown kind %r" % kind
     red, was_red = safety.redact(text)
@@ -378,6 +382,34 @@ def refused_collision(text: str, threshold: float = REFUSED_DUP_THRESHOLD) -> tu
 
 
 # ------------------------------------------------------------- candidates ---
+def _with_candidate_lock(fn):
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        # Lock a stable file, not the candidate inode being replaced or moved.
+        with open(os.path.join(paths.home(), ".candidate-write.lock"), "a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            return fn(*args, **kwargs)
+    return locked
+
+
+def _write_candidate(path: str, meta: dict, body: str) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".candidate-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(emit(meta, body))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+@_with_candidate_lock
 def _record_rediscovery(cid: str, session: str) -> str | None:
     """Record that an agent re-learned an existing candidate in another session.
 
@@ -411,12 +443,12 @@ def _record_rediscovery(cid: str, session: str) -> str | None:
         p = os.path.join(paths.archive_dir("candidates"), cid + ".md")
         if os.path.isfile(p):
             loc = paths.archive_dir("candidates")
-    with open(os.path.join(loc, cid + ".md"), "w", encoding="utf-8") as fh:
-        fh.write(emit(meta, body))
+    _write_candidate(os.path.join(loc, cid + ".md"), meta, body)
     return "duplicate of %s (rediscovered in a later session: %d distinct sessions now; use `sleepctl show %s` to review)" % (
         cid, n, cid)
 
 
+@_with_candidate_lock
 def keep_candidate(cid: str, weeks: float = 8.0) -> tuple[bool, str]:
     """Mark a provisional record as deliberately parked for `weeks`.
 
@@ -446,8 +478,7 @@ def keep_candidate(cid: str, weeks: float = 8.0) -> tuple[bool, str]:
         if os.path.isfile(p):
             loc = paths.archive_dir("candidates")
     try:
-        with open(os.path.join(loc, cid + ".md"), "w", encoding="utf-8") as fh:
-            fh.write(emit(meta, body))
+        _write_candidate(os.path.join(loc, cid + ".md"), meta, body)
     except OSError as exc:
         return False, "could not write %s: %s" % (cid, exc)
     return True, "kept %s until %s (%d day(s))" % (cid, until, days)
@@ -459,6 +490,7 @@ def _date_plus_days(day: str, days: int) -> str:
     return (base + timedelta(days=days)).strftime("%Y-%m-%d")
 
 
+@_with_candidate_lock
 def record_injection(ids: list[str]) -> int:
     """Stamp `injected`/`injected_at` on the records a session's context just carried.
 
@@ -471,21 +503,18 @@ def record_injection(ids: list[str]) -> int:
     """
     n = 0
     for cid in ids:
-        got = get_candidate(cid)
-        if not got:
-            continue
-        meta, body = got
-        meta["injected"] = str(int(meta.get("injected", 0) or 0) + 1)
-        meta["injected_at"] = paths.now()
-        loc = paths.candidates_dir()
-        if not os.path.isfile(os.path.join(loc, cid + ".md")):
-            p = os.path.join(paths.archive_dir("candidates"), cid + ".md")
-            if os.path.isfile(p):
-                loc = paths.archive_dir("candidates")
         try:
-            with open(os.path.join(loc, cid + ".md"), "w", encoding="utf-8") as fh:
-                fh.write(emit(meta, body))
-        except OSError:
+            got = get_candidate(cid)
+            if not got:
+                continue
+            meta, body = got
+            meta["injected"] = str(int(meta.get("injected", 0) or 0) + 1)
+            meta["injected_at"] = paths.now()
+            loc = paths.candidates_dir()
+            if not os.path.isfile(os.path.join(loc, cid + ".md")):
+                loc = paths.archive_dir("candidates")
+            _write_candidate(os.path.join(loc, cid + ".md"), meta, body)
+        except (OSError, ValueError):
             continue
         n += 1
     return n
@@ -500,6 +529,8 @@ def add_candidate(text: str, kind: str = "fact", source: str = "agent",
     text = (text or "").strip()
     if not text:
         return False, "empty"
+    if safety.is_pipeline_payload(text):
+        return False, "internal Sleep payload, not memory"
     red, was_red = safety.redact(text)
     relay = safety.relay_reason(red) if source == "user" else None
     if relay:
@@ -554,8 +585,7 @@ def add_candidate(text: str, kind: str = "fact", source: str = "agent",
         "notes": notes.replace("\n", " "),
     }
     p = os.path.join(paths.candidates_dir(), rec["id"] + ".md")
-    with open(p, "w", encoding="utf-8") as fh:
-        fh.write(emit(rec, red))
+    _write_candidate(p, rec, red)
     return True, rec["id"]
 
 
@@ -569,11 +599,11 @@ def list_candidates(status: str | None = None, with_body: bool = False) -> list[
         try:
             with open(p, encoding="utf-8") as fh:
                 meta, body = parse(fh.read())
-        except OSError:
+        except (OSError, UnicodeError):
             continue
         # No id means no verb can address it (get_candidate builds a path from the id),
         # and callers that key on `id` would raise. Unaddressable, so not a candidate.
-        if not meta.get("id"):
+        if meta.get("id") != name[:-3] or not body.strip():
             continue
         meta["_path"] = p
         if with_body:
@@ -585,17 +615,19 @@ def list_candidates(status: str | None = None, with_body: bool = False) -> list[
 
 
 def get_candidate(cid: str) -> tuple[dict, str] | None:
-    p = os.path.join(paths.candidates_dir(), cid + ".md")
-    if not os.path.isfile(p):
-        # Promoted records live in the archive; look there too so provenance
-        # survives and a second promote attempt gets a real answer, not "missing".
-        p = os.path.join(paths.archive_dir("candidates"), cid + ".md")
-    if not os.path.isfile(p):
-        return None
-    with open(p, encoding="utf-8") as fh:
-        return parse(fh.read())
+    for directory in (paths.candidates_dir(), paths.archive_dir("candidates")):
+        p = os.path.join(directory, cid + ".md")
+        try:
+            with open(p, encoding="utf-8") as fh:
+                meta, body = parse(fh.read())
+        except (OSError, UnicodeError):
+            continue
+        if meta.get("id") == cid and body.strip():
+            return meta, body
+    return None
 
 
+@_with_candidate_lock
 def set_status(cid: str, status: str, extra: dict | None = None) -> bool:
     got = get_candidate(cid)
     if not got:
@@ -612,8 +644,7 @@ def set_status(cid: str, status: str, extra: dict | None = None) -> bool:
     if meta.get("promoted_to") or not os.path.isfile(os.path.join(loc, cid + ".md")):
         if os.path.isfile(os.path.join(paths.archive_dir("candidates"), cid + ".md")):
             loc = paths.archive_dir("candidates")
-    with open(os.path.join(loc, cid + ".md"), "w", encoding="utf-8") as fh:
-        fh.write(emit(meta, body))
+    _write_candidate(os.path.join(loc, cid + ".md"), meta, body)
     # A promoted record belongs in the archive, not in the pool a reviewer reads.
     # `promote` used to make that move by hand, so any other path that set the status
     # left the file behind in candidates/. The rule lives here now, in one place.

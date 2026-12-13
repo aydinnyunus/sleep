@@ -44,6 +44,7 @@ class PiPackage(unittest.TestCase):
         paths = {item["path"] for item in report["files"]}
         required = {"package.json", "extension/index.ts", "skills/sleep/SKILL.md",
                     "sleep.py", "sleepkit/cli.py", "prompts/consolidate.md",
+                    "prompts/contradiction-check.md", "prompts/replay-task.md",
                     "replay/tasks.json", "LICENSE"}
         self.assertEqual(required - paths, set(), sorted(paths))
         self.assertFalse(any("__pycache__" in path or path.endswith((".pyc", ".pyo"))

@@ -9,6 +9,7 @@
 set +e
 umask 077
 [ "${SLEEP_DISABLE:-0}" = "1" ] && exit 0
+[ "${SLEEP_LLM_INVOKED:-0}" = "1" ] && exit 0
 [ -t 0 ] && exit 0                      # stdin is a terminal => manual test run, no payload
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v python3 >/dev/null 2>&1 || exit 0
