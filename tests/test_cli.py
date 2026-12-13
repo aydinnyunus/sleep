@@ -1301,6 +1301,25 @@ class Doctor(Sandbox):
         self.assertEqual(len(hit), 1, issues)
         self.assertEqual(sorted(hit[0]["pair"]), ["cnew", "cold"])
 
+    def test_a_decided_pair_stops_being_reported_as_contradicting(self):
+        """A contradiction is a decision a person still has to make. Once the older
+        record has been superseded the decision is made, and re-reporting the pair asks
+        them to redo a step they already did: the live store kept naming a superseded
+        pair after a real `supersede`, because the scan built its pool with no status
+        filter and supersede leaves the decided file in place by design."""
+        self.seed_candidate("cold", "The deploy host is mars.internal and we push from prod.",
+                            cwd=self.proj_a, ts="2026-01-01T00:00:00+0300")
+        self.seed_candidate("cnew", "The deploy host is no longer mars.internal; we push from staging now.",
+                            cwd=self.proj_a, ts="2026-01-05T00:00:00+0300")
+        issues = json.loads(self.cli("doctor", "--json").stdout)
+        self.assertIn("contradicting-candidates", {i["issue"] for i in issues},
+                      "control: an undecided pair is exactly what this scan is for")
+        got = self.cli("supersede", "cold", "cnew")
+        self.assertEqual(got.returncode, 0, got.stderr)
+        issues = json.loads(self.cli("doctor", "--json").stdout)
+        self.assertNotIn("contradicting-candidates", {i["issue"] for i in issues},
+                         "supersede decided this pair; reporting it again re-asks a made decision")
+
     def test_a_late_note_about_an_old_state_is_named_the_claim_not_the_correction(self):
         """Two clocks, and a case where reading them the wrong way inverts the advice.
 
