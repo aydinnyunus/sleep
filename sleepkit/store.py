@@ -1466,7 +1466,13 @@ def doctor(memory_dir: str | None = None, targets: list[str] | None = None,
                 if nlow in text.lower():
                     out.append({"issue": "stale-value-in-memory", "file": p,
                                 "value": needle})
-    pool_records = list_candidates(with_body=True)
+    # The pair and memory scans below answer one question: what does a person still
+    # have to decide? A record that already carries a verdict (refused, superseded) is
+    # not waiting for one, and re-reporting a decided pair asks the reviewer to redo a
+    # step they did - supersede changes status in place, so the decided file is still
+    # in the pool directory. The queue checks further down filter the same way; this
+    # pool was the one left unfiltered (see cli.py `_doctor_shortlist` for the match).
+    pool_records = list_candidates(status="provisional", with_body=True)
     pool = [(c["id"], c.get("_body", "")) for c in pool_records]
     # Two clocks per record: ts is when this store first held the claim, event_at is when
     # the record itself says the described thing was true. A session can learn an old fact
