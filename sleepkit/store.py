@@ -43,6 +43,13 @@ UNUSED_CANDIDATE_WEEKS = 8.0
 # nothing is.
 MIN_SERVED_IGNORED = 2
 
+# How long a provisional record may sit in the store having never reached a session
+# before `never-served-candidate` names it. Two weeks, not the kind's unused window:
+# this is a backlog notice ("nobody has read this yet"), not a verdict on the record,
+# and the kind windows (13-52 weeks) would keep it silent through the whole period in
+# which the answer is still cheap. Report only, and no promote/refuse is implied.
+NEVER_SERVED_NOTICE_WEEKS = 2.0
+
 # What the two constants above are a default FOR. A record's kind is not decoration:
 # a warning that nobody re-learned in a month is not the same debt as a preference
 # nobody re-learned in a month, and the flat constants made the four kinds behave
@@ -115,6 +122,24 @@ def _hours_since(ts: str) -> float | None:
     if dt.tzinfo is None:
         dt = dt.astimezone()
     return (datetime.now(dt.tzinfo) - dt).total_seconds() / 3600.0
+
+
+def _count(rec: dict, field: str) -> int:
+    """An integer counter from a record's frontmatter, tolerating old shapes.
+
+    Frontmatter is text, so every counter comes back as a string; a record written by
+    an older version, edited by hand, or half-written by a crash can carry anything in
+    that slot ("n/a", "", "3 books"). The doctor reads these counters to decide what to
+    report, and one unparseable value used to abort the whole report with a ValueError,
+    which is the worst outcome for a read-only diagnosis: it hides every other finding
+    behind one bad record. Anything that is not a plain integer reads as 0, which is the
+    safe direction for each caller (served, rediscovered): "not proven to have happened".
+    """
+    try:
+        return int(str(rec.get(field, 0) or 0).strip())
+    except (TypeError, ValueError):
+        return 0
+
 
 IDX_BEGIN = "<!-- sleep:begin (managed by sleepctl; lines here are appended, never rewritten) -->"
 IDX_END = "<!-- sleep:end -->"
@@ -1526,7 +1551,7 @@ def doctor(memory_dir: str | None = None, targets: list[str] | None = None,
             out.append({"issue": "stale-candidate-unrediscovered", "id": c["id"],
                         "kind": kind, "threshold_weeks": stale_weeks,
                         "age_days": int(age_h // 24),
-                        "last_seen": str(last)[:10], "rediscovered": int(c.get("rediscovered", 0) or 0)})
+                        "last_seen": str(last)[:10], "rediscovered": _count(c, "rediscovered")})
         # The third emptiness, and the one the first two cannot see. `unused` below
         # needs served == 0, so a record that entered a session's context twice and
         # was never promoted, never re-learned and never asked for is invisible to
@@ -1539,7 +1564,7 @@ def doctor(memory_dir: str | None = None, targets: list[str] | None = None,
         # not "has this gone bad" but "has anything happened since it entered the
         # context at all". It stays report only, like every other line here: the
         # answer is a promote, a drop, or `sleep keep`, and all three are a person's.
-        served = int(c.get("injected", 0) or 0)
+        served = _count(c, "injected")
         redis = int(c.get("rediscovered", 0) or 0)
         if served >= MIN_SERVED_IGNORED and redis == 0 and age_h is not None:
             if age_h >= stale_weeks * 7 * 24 / 2:
@@ -1558,7 +1583,7 @@ def doctor(memory_dir: str | None = None, targets: list[str] | None = None,
             continue
         if is_kept(c):
             continue
-        served = int(c.get("injected", 0) or 0) + int(c.get("rediscovered", 0) or 0)
+        served = _count(c, "injected") + _count(c, "rediscovered")
         if served:
             continue
         _stale_weeks, unused_weeks, kind = lifetime_for(c.get("kind", ""))
@@ -1566,6 +1591,30 @@ def doctor(memory_dir: str | None = None, targets: list[str] | None = None,
         if age_h is not None and age_h >= unused_weeks * 7 * 24:
             out.append({"issue": "unused-candidate-never-served", "id": c["id"],
                         "kind": kind, "threshold_weeks": unused_weeks,
+                        "age_days": int(age_h // 24),
+                        "injected": 0, "rediscovered": 0})
+    # `unused-candidate-never-served` waits for the kind's full unused window (26 weeks
+    # for a preference), which is the right bar for "this never paid for itself". It is
+    # too slow to answer the other question the same state raises: has this record ever
+    # reached a session at all? A record that entered the store and was never served is
+    # invisible work - nothing was decided about it and nothing was learned from it -
+    # and with a growing intake the first weeks of that state are the cheap moment to
+    # name it, while a person can still remember the session it came from.
+    #
+    # Deliberately narrower than the check above: only records that have been INTERRUPTED
+    # before they ever reached a prompt are the ones no `inject` could have carried,
+    # because the answer for a served record belongs to `served-ignored` instead. Nothing
+    # is dropped here; the report is the only output.
+    for c in list_candidates():
+        if c.get("status") != "provisional" or is_kept(c):
+            continue
+        if _count(c, "injected") or _count(c, "rediscovered"):
+            continue
+        _stale_weeks, _unused_weeks, kind = lifetime_for(c.get("kind", ""))
+        age_h = _hours_since(str(c.get("ts", ""))) if c.get("ts") else None
+        if age_h is not None and age_h >= NEVER_SERVED_NOTICE_WEEKS * 7 * 24:
+            out.append({"issue": "never-served-candidate", "id": c["id"],
+                        "kind": kind, "threshold_weeks": NEVER_SERVED_NOTICE_WEEKS,
                         "age_days": int(age_h // 24),
                         "injected": 0, "rediscovered": 0})
     # The one input limit that is not a content judgement: a pass is shown only the
@@ -1578,13 +1627,13 @@ def doctor(memory_dir: str | None = None, targets: list[str] | None = None,
     # raised to a failure, because a large session may be a real backlog.
     from . import consolidate as _consolidate
     _window = _consolidate.BUFFER_WINDOW
-    for _session, _count in sorted(buffer_session_counts().items()):
-        if _count > _window:
+    for _session, _rows in sorted(buffer_session_counts().items()):
+        if _rows > _window:
             out.append({"issue": "buffer-exceeds-consolidation-window",
                         "session": _session,
-                        "buffer_records": _count,
+                        "buffer_records": _rows,
                         "window": _window,
-                        "outside_window": _count - _window})
+                        "outside_window": _rows - _window})
     for cid, body in pool:
         for path, text in bodies.items():
             # MEMORY.md is the index: it restates every entry by design, so scoring
