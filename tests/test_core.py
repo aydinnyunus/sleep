@@ -392,6 +392,32 @@ class T(unittest.TestCase):
         with open(p, "w", encoding="utf-8") as fh:
             fh.write(store.emit(meta, body))
 
+    def test_an_unparseable_counter_does_not_abort_the_report(self):
+        # Frontmatter is text: a record written by an older version, edited by hand or
+        # half-written by a crash can carry a non-numeric counter, and one such value
+        # used to abort the whole diagnosis with a ValueError, hiding every other
+        # finding behind one bad record.
+        cid = self._record("the staging gateway prefers keep alive connections", "fact", 60)
+        p = os.path.join(paths.candidates_dir(), cid + ".md")
+        with open(p, encoding="utf-8") as fh:
+            text = fh.read()
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text.replace("status: provisional", "status: provisional\ninjected: n/a"))
+        rows = store.doctor()
+        self.assertIsInstance(rows, list)
+        self.assertEqual([r for r in rows if r["issue"] == "served-ignored" and r["id"] == cid], [])
+
+    def test_a_record_no_session_ever_saw_is_named_within_weeks(self):
+        # A record that entered the store and was never served is invisible work: nothing
+        # was decided about it and nothing was learned from it. The kind's unused window
+        # (26 weeks for a preference) is the verdict bar, not the backlog notice.
+        watched = self._record("the review queue prefers newest first", "preference", 21 * 24)
+        served = self._record("the deploy window opens on Monday", "fact", 21 * 24)
+        self._serve(served, 1)
+        rows = [r for r in store.doctor() if r["issue"] == "never-served-candidate"]
+        self.assertEqual([r["id"] for r in rows], [watched])
+        self.assertEqual(rows[0]["threshold_weeks"], 2.0)
+
     def test_a_served_candidate_nobody_acted_on_is_named(self):
         # The stuck queue: 11 records entered sessions (injected), none was re-learned
         # (rediscovered), none was promoted. `unused` cannot see them because served>0
