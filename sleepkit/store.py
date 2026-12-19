@@ -353,6 +353,15 @@ def buffer_backlog() -> dict:
 # already judged and rejected, so colliding with it should refuse the write.
 REFUSED_DUP_THRESHOLD = 0.42
 
+# The bar for treating a new record as a restatement of one already held. Two
+# conditions, because one bar was measurably wrong in both directions on the live
+# pool: token Jaccard alone at 0.6 missed paraphrases that keep the same phrasing
+# (0.56 token / 0.70 bigram for "socket ci scans only the cwd"), while a lower
+# token bar alone refused different claims that share subject vocabulary (0.42 /
+# 0.54 for the KR-id mapping vs the five missing indexes).
+NEAR_DUP_TOKEN_BAR = 0.36
+NEAR_DUP_BIGRAM_BAR = 0.6
+
 # A contradiction is not a synonym for "similar": near-duplicates restate the same
 # fact, contradicting records assert opposite things about the same subject. Only
 # pairs that share most of their wording AND carry an explicit correction marker on
@@ -385,13 +394,23 @@ def similarity(a: str, b: str) -> float:
     return len(ta & tb) / float(len(ta | tb))
 
 
-def nearest(text: str, pool: list[tuple[str, str]], threshold: float = 0.6) -> tuple[str, float]:
-    best, score = "", 0.0
+def nearest(text: str, pool: list[tuple[str, str]],
+            threshold: float = NEAR_DUP_TOKEN_BAR,
+            confirm: float = NEAR_DUP_BIGRAM_BAR) -> tuple[str, float]:
+    """The pool entry that restates this text, as (id, token score), else ("", best).
+
+    A pair counts as the same claim only when it clears both bars: token Jaccard
+    says the two share vocabulary, bigram Jaccard says they share phrasing. The
+    measurements behind both numbers are at NEAR_DUP_TOKEN_BAR.
+    """
+    score, hit = 0.0, ""
     for ident, other in pool:
         s = similarity(text, other)
         if s > score:
-            best, score = ident, s
-    return (best, score) if score >= threshold else ("", score)
+            score = s
+        if not hit and s >= threshold and ngram_similarity(text, other) >= confirm:
+            hit = ident
+    return (hit, score) if hit else ("", score)
 
 
 def ngram_similarity(a: str, b: str) -> float:

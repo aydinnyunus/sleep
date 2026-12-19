@@ -115,6 +115,37 @@ class T(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertIn("duplicate of", why)
 
+
+    def test_a_paraphrase_below_the_old_bar_is_still_a_duplicate(self):
+        """The live pool held restatements that the 0.6 token bar let through: the
+        same finding written twice with slightly different wording. Vocabulary plus
+        phrasing catches them without lowering the bar far enough to swallow a
+        different claim that happens to name the same system."""
+        first = ("socket ci scans only the current working directory, so a scan "
+                 "started from the repo root misses the per-app lockfiles")
+        second = ("socket ci scans the current working directory only, so a scan "
+                  "started from the repo root misses the lockfiles in each app")
+        ok, cid = store.add_candidate(first, kind="fact", source="agent", cwd="/tmp/p")
+        self.assertTrue(ok, cid)
+        ok2, why = store.add_candidate(second, kind="fact", source="agent",
+                                       session="sess-other", cwd="/tmp/p")
+        self.assertFalse(ok2, why)
+
+    def test_shared_subject_vocabulary_is_not_a_duplicate(self):
+        """Two claims can name the same service and still be different facts. The
+        token score alone called these a pair (0.42 on the live pool); the phrasing
+        score keeps them apart."""
+        ok, cid = store.add_candidate(
+            "Against the okayr cluster the service uses, five indexes do not exist "
+            "and every query that names one returns a 404", kind="warning",
+            source="agent", cwd="/tmp/q")
+        self.assertTrue(ok, cid)
+        ok2, cid2 = store.add_candidate(
+            "The key-result ids that go dark when that same cluster is missing its "
+            "indexes map as follows: 4.1.19 to the ebpf metric, 4.1.21 to the mr "
+            "merge count", kind="fact", source="agent", cwd="/tmp/q")
+        self.assertTrue(ok2, cid2)
+
     def test_agent_relearned_fact_records_rediscovery_not_duplicate(self):
         """The reviewer's 'rediscovered twice is worth keeping' filter signal: when the
         agent independently re-proposes a fact it already holds as a provisional in a
