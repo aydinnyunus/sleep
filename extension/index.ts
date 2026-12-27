@@ -108,21 +108,32 @@ function sessionId(ctx) {
   try { return ctx?.sessionManager?.getSessionId?.() || ""; } catch { return ""; }
 }
 
-/** Runs sleepctl and waits. Never throws. The stderr head goes into the reason: an argparse error or a traceback is what the human needs to see. */
+/**
+ * Runs sleepctl and waits. Never throws, synchronously or asynchronously. execFile can throw
+ * before it returns a ChildProcess when the spawn itself fails with an unmapped error (for
+ * example "spawn UNKNOWN" on Windows); inside the Promise executor that becomes a rejection,
+ * which a caller that does not await it cannot catch. Report it through the same
+ * { ok:false, reason } shape as any other failed run. The stderr head goes into the reason:
+ * an argparse error or a traceback is what the human needs to see.
+ */
 function sleepctl(args, timeoutMs = 20000) {
   if (DISABLED()) return Promise.resolve({ ok: false, reason: "sleep disabled (SLEEP_DISABLE=1)" });
   if (!existsSync(SLEEPCTL)) return Promise.resolve({ ok: false, reason: "sleep.py missing at " + SLEEPCTL });
   return new Promise((resolve) => {
-    execFile("python3", [SLEEPCTL, ...args],
-      { timeout: timeoutMs, maxBuffer: 4 << 20, cwd: REPO, env: { ...process.env, SLEEP_HOME } },
-      (err, stdout, stderr) => {
-        const out = String(stdout || "");
-        const errText = String(stderr || "");
-        if (err && !out) {
-          return resolve({ ok: false, reason: (String(err.message) + " | " + errText).slice(0, 200) });
-        }
-        resolve({ ok: !err, stdout: out, stderr: errText });
-      });
+    try {
+      execFile("python3", [SLEEPCTL, ...args],
+        { timeout: timeoutMs, maxBuffer: 4 << 20, cwd: REPO, env: { ...process.env, SLEEP_HOME } },
+        (err, stdout, stderr) => {
+          const out = String(stdout || "");
+          const errText = String(stderr || "");
+          if (err && !out) {
+            return resolve({ ok: false, reason: (String(err.message) + " | " + errText).slice(0, 200) });
+          }
+          resolve({ ok: !err, stdout: out, stderr: errText });
+        });
+    } catch (err) {
+      resolve({ ok: false, reason: ("spawn failed: " + String(err?.message || err)).slice(0, 200) });
+    }
   });
 }
 
